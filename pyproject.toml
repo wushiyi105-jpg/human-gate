@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "human-gate"
+version = "0.1.0"
+description = "集中人工审批"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+human-gate = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
