@@ -42,10 +42,12 @@ jobs:
           import sys
 
           text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
-          for match in re.finditer(r"^(?:FAIL|ERROR): .*$", text, re.M):
-              print(f"::error title=failing-test::{match.group(0)}")
-          lines = [line[:300] for line in text.splitlines()[-70:]]
-          print("::error title=traceback-tail::" + "%0A".join(lines).replace("%", "%25"))
+          blocks = re.findall(r"^(?:FAIL|ERROR)(?: \[[^\]]+\])?: .*?(?=\n(?:={70,}|-{70,}|Ran \d+ tests|$))", text, re.M | re.S)
+          for block in blocks:
+              print("::error title=failing-test::" + block[:12000].replace("%", "%25").replace("\n", "%0A"))
+          if not blocks:
+              lines = [line[:300] for line in text.splitlines()[-70:]]
+              print("::error title=traceback-tail::" + "%0A".join(lines).replace("%", "%25"))
           PY
           fi
           exit "$status"
@@ -108,4 +110,5 @@ jobs:
           name: ui-evidence
           path: artifacts/ui-evidence
           if-no-files-found: error
+
 
