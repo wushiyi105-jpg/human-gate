@@ -32,15 +32,27 @@ jobs:
       - name: Unit tests with JUnit
         run: |
           mkdir -p artifacts/junit
-          uv run python -m xmlrunner discover -s tests -v --output-file artifacts/junit/test-${{ matrix.python-version }}.xml
+          set +e
+          uv run python -m xmlrunner discover -s tests -v --output-file artifacts/junit/test-${{ matrix.python-version }}.xml 2>&1 | tee artifacts/junit/test-${{ matrix.python-version }}.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "### test (${{ matrix.python-version }}) failed"
+              echo '```'
+              grep -E '^(FAIL|ERROR):|AssertionError|Traceback|Ran [0-9]+ tests|^FAILED' "artifacts/junit/test-${{ matrix.python-version }}.log" | tail -80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
       - name: Demo flow
         run: uv run python -m app.cli demo
       - name: Upload JUnit
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ matrix.python-version }}
           path: artifacts/junit
-          if-no-files-found: error
+          if-no-files-found: warn
 
   wheel:
     runs-on: ubuntu-latest
