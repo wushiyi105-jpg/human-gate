@@ -148,6 +148,15 @@ class Handler(BaseHTTPRequestHandler):
                         "real_email_sent": False,
                         "screen_reader_tested": False,
                         "wcag_full_audit": False,
+                        "identity_authenticated": False,
+                        "identity_source": "self_reported_form_input",
+                        "separation_basis": "casefolded_requester_reviewer_string_only",
+                        "receipt_kind": "sha256_content_digest_for_comparison",
+                        "receipt_tamper_proof": False,
+                        "receipt_verification": {
+                            "method": "canonical JSON SHA-256 over request_digest, policy, status, approvals, issued_at and boundary",
+                            "fields": "request.result.receipt_payload, request.result.receipt",
+                        },
                     },
                 }
                 return self._send(
@@ -206,16 +215,14 @@ class Handler(BaseHTTPRequestHandler):
                 item = store.get(match.group(1))
                 if not item or item["kind"] != domain.KIND:
                     raise ValueError("审批请求不存在")
-                result = domain.act(item, form.get("action", ""), form)
-                store.update_result(item["id"], result)
-                return self._respond(*_redirect(f"/app/requests/{item['id']}"))
+                updated = store.act_request(item["id"], form.get("action", ""), form)
+                return self._respond(*_redirect(f"/app/requests/{updated['id']}"))
             match = re.fullmatch(r"/app/requests/([a-f0-9]{12})/memo", path)
             if match:
                 item = store.get(match.group(1))
                 if not item or item["kind"] != domain.KIND:
                     raise ValueError("审批请求不存在")
-                result = domain.save_memo(item, form)
-                store.update_result(item["id"], result)
+                store.save_memo_request(item["id"], form)
                 return self._respond(*_redirect(f"/app/requests/{item['id']}?ok=审批摘要已保存"))
             match = re.fullmatch(r"/ai/([a-f0-9]{12})/(judge|explain|generate|observe)", path)
             if match:
@@ -234,8 +241,10 @@ class Handler(BaseHTTPRequestHandler):
                 item = store.get(pending["request_id"])
                 if not item:
                     raise ValueError("审批请求不存在")
-                run = ai.confirm(store, pending, item)
-                return self._respond(*_redirect(f"/app/ai/runs/{run['id']}"))
+                outcome = ai.confirm(store, pending, item)
+                if outcome["kind"] == "pending":
+                    return self._respond(*_redirect(f"/app/ai/pending/{outcome['pending']['id']}"))
+                return self._respond(*_redirect(f"/app/ai/runs/{outcome['run']['id']}"))
             match = re.fullmatch(r"/ai/pending/([a-f0-9]{12})/cancel", path)
             if match:
                 pending = store.get_pending(match.group(1))

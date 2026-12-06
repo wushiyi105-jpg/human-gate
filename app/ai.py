@@ -36,9 +36,11 @@ TOOL_CATALOG = [
 ]
 STEP_SCHEMA = {
     "action": "只允许 read_request、read_policy、read_approvals、read_execution_receipt 或 finish",
-    "tool_observations": "请求中已附带只读工具结果，模型不得请求额外副作用工具",
+    "tool_observations": "每一步只附带已由本机执行并登记的只读工具结果",
     "result": "finish 时放该能力的最终 JSON",
 }
+MAX_TOOL_STEPS = 4
+TOOL_ACTIONS = ("read_request", "read_policy", "read_approvals", "read_execution_receipt")
 
 
 class AIError(ValueError):
@@ -95,28 +97,81 @@ def _tool_observations(result: dict[str, Any], payload: dict[str, Any]) -> list[
     return observations
 
 
+def _tool_result(result: dict[str, Any], action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if action == "read_request":
+        return {
+            "action": result["action"],
+            "requester": result["requester"],
+            "recipients": result["recipients"],
+            "template": result["template"],
+            "risk": result["risk"],
+            "context": result["context"],
+            "evidence": result.get("evidence", ""),
+            "status": result["status"],
+            "approval_version": int(result.get("approval_version", 0)),
+        }
+    if action == "read_policy":
+        return result["policy"]
+    if action == "read_approvals":
+        return result.get("approvals", [])
+    if action == "read_execution_receipt":
+        output = str(payload.get("output", ""))
+        return {"chars": len(output), "digest": domain.digest(output), "result": output[:20000]}
+    raise AIError("未知只读工具")
+
+
 def messages_for(
     result: dict[str, Any],
     capability: str,
     payload: dict[str, Any] | None = None,
+    tool_history: list[dict[str, Any]] | None = None,
+    step: int = 0,
 ) -> list[dict[str, str]]:
     if capability not in INSTRUCTIONS:
         raise AIError("未知能力")
     payload = payload or {}
-    user: dict[str, Any] = {
-        "task": capability,
-        "instruction": INSTRUCTIONS[capability],
-        "request": snapshot(result),
-        "tools": TOOL_CATALOG,
-        "tool_observations": _tool_observations(result, payload),
-        "step_schema": STEP_SCHEMA,
-        "rules": [
-            "只读工具结果已经在请求中，不能再请求 shell、文件写入、网络或其他副作用工具。",
-            "所有结论必须能追溯到 request 或 tool_observations。",
-            "不得生成 approval、receipt 或改变状态的指令；人工决定只能由页面表单写入。",
-            "最终只返回一个 JSON 对象。",
-        ],
-    }
+    history = tool_history or []
+    if capability == "observe":
+        allowed = list(TOOL_ACTIONS)
+        if not str(payload.get("output", "")):
+            allowed.remove("read_execution_receipt")
+        instruction = (
+            '第一步选择一个只读工具，返回 {"action":"read_request|read_policy|read_approvals|'
+            'read_execution_receipt|finish","reason":"一句话"}。完成所需观察后返回 '
+            '{"action":"finish","notes":["最多 4 条候选解释"]}。不得请求未登记工具或副作用。'
+        )
+        user: dict[str, Any] = {
+            "task": capability,
+            "instruction": instruction,
+            "request": snapshot(result),
+            "tools": [item for item in TOOL_CATALOG if item["name"] in allowed],
+            "allowed_tools": allowed,
+            "tool_history": history,
+            "step": step,
+            "must_finish": step >= MAX_TOOL_STEPS - 1,
+            "step_schema": STEP_SCHEMA,
+            "rules": [
+                "每一步只选择一个工具或 finish；工具由本机执行，模型不直接访问数据库或网络。",
+                "下一步、缺项、审批状态和回执由本机按请求与审批记录重算，模型只给候选解释。",
+                "不得生成 approval、receipt 或改变状态的指令；人工决定只能由页面表单写入。",
+                "最终只返回一个 JSON 对象。",
+            ],
+        }
+    else:
+        user = {
+            "task": capability,
+            "instruction": INSTRUCTIONS[capability],
+            "request": snapshot(result),
+            "tools": TOOL_CATALOG,
+            "tool_observations": _tool_observations(result, payload),
+            "step_schema": STEP_SCHEMA,
+            "rules": [
+                "只读工具结果已经在请求中，不能再请求 shell、文件写入、网络或其他副作用工具。",
+                "所有结论必须能追溯到 request 或 tool_observations。",
+                "不得生成 approval、receipt 或改变状态的指令；人工决定只能由页面表单写入。",
+                "最终只返回一个 JSON 对象。",
+            ],
+        }
     return [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
@@ -128,6 +183,7 @@ def preview_text(result: dict[str, Any], capability: str, settings: dict[str, An
     return (
         f"将把《{result['action']}》的审批快照和只读工具结果发送给 "
         f"{settings.get('model_name') or '模型'}，执行「{label}」能力。确认前不会联网。"
+        + ("观察能力每一步只执行一个登记的只读工具，必须逐次确认；模型不会直接批准或执行外部动作。" if capability == "observe" else "")
     )
 
 
@@ -184,6 +240,9 @@ def preview(
             send_digest=send_digest(messages),
             request_snapshot=snapshot(request["result"]),
             config_snapshot=store.config_snapshot(),
+            approval_version=int(request["result"].get("approval_version", 0)),
+            step=0,
+            tool_history=[],
         ),
     }
 
@@ -210,6 +269,7 @@ def _parse_output(
     capability: str,
     request_result: dict[str, Any],
     payload: dict[str, Any],
+    tool_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if capability == "judge":
         verdict = str(data.get("verdict", "")).strip()
@@ -238,6 +298,8 @@ def _parse_output(
         }
     if capability == "observe":
         base = domain.capability(request_result, "observe", payload)
+        history = tool_history or []
+        base["steps"] = history
         base["model_notes"] = [str(item)[:300] for item in (data.get("notes") or [])][:10]
         base["notes"] = ["模型只提供候选解释，下一步以本机工具结果为准。"] + base["model_notes"]
         base["authoritative"] = True
@@ -250,30 +312,129 @@ def parse_remote(
     capability: str,
     request_result: dict[str, Any],
     payload: dict[str, Any] | None = None,
+    tool_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return _parse_output(_extract_json(content), capability, request_result, payload or {})
+    return _parse_output(_extract_json(content), capability, request_result, payload or {}, tool_history)
+
+
+def _parse_tool_choice(
+    content: str,
+    *,
+    allowed: list[str],
+    must_finish: bool,
+) -> dict[str, Any]:
+    data = _extract_json(content)
+    action = str(data.get("action", "")).strip()
+    if action not in allowed and action != "finish":
+        raise AIError("模型请求了未登记的只读工具")
+    if must_finish and action != "finish":
+        raise AIError("已达到工具步数上限，模型必须返回 finish")
+    if action == "finish":
+        return {"action": "finish", "notes": [str(item)[:300] for item in (data.get("notes") or [])][:10]}
+    return {"action": action, "reason": str(data.get("reason", ""))[:300]}
 
 
 def confirm(store: Any, pending: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
-    settings = store.get_settings()
-    messages = pending["messages"]
+    """Claim one confirmed send, execute one bounded step, and conditionally commit its result."""
     claimed = store.claim_pending(
         pending["id"],
         request["id"],
-        int(settings["daily_limit"]),
         request_digest=domain.digest(snapshot(request["result"])),
-        config_digest=store.config_digest(),
-        send_digest=send_digest(messages),
+        send_digest=send_digest(pending["messages"]),
+        approval_version=int(pending.get("approval_version", 0)),
     )
+    settings = claimed["settings"]
+    messages = claimed["messages"]
     try:
         result = model.complete(
             base_url=settings["base_url"],
-            api_key=store.get_api_key(),
+            api_key=claimed["api_key"],
             model=settings["model_name"],
             messages=messages,
             max_tokens=int(settings["max_output_tokens"]),
             timeout=float(settings["timeout_seconds"]),
         )
+        if claimed["capability"] == "observe":
+            allowed = list(TOOL_ACTIONS)
+            if not str(claimed["payload"].get("output", "")):
+                allowed.remove("read_execution_receipt")
+            decision = _parse_tool_choice(
+                result.content,
+                allowed=allowed,
+                must_finish=claimed["step"] >= MAX_TOOL_STEPS - 1,
+            )
+            history = claimed["tool_history"]
+            if decision["action"] != "finish":
+                observation = _tool_result(request["result"], decision["action"], claimed["payload"])
+                step_output = {
+                    "action": decision["action"],
+                    "reason": decision["reason"],
+                    "observation": observation,
+                    "step": claimed["step"],
+                    "authoritative": False,
+                    "_meta": {
+                        "provider": "byok",
+                        "model": settings["model_name"],
+                        "step": claimed["step"],
+                        "tool": decision["action"],
+                    },
+                }
+                store.finish_pending(
+                    claimed,
+                    step_output,
+                    model=settings["model_name"],
+                    latency_ms=result.latency_ms,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                )
+                next_history = history + [{"tool": decision["action"], "result": observation}]
+                next_messages = messages_for(
+                    request["result"],
+                    "observe",
+                    claimed["payload"],
+                    next_history,
+                    claimed["step"] + 1,
+                )
+                next_pending = store.create_pending(
+                    request_id=request["id"],
+                    capability="observe",
+                    payload=claimed["payload"],
+                    messages=next_messages,
+                    preview=preview_text(request["result"], "observe", settings),
+                    request=request_for(settings, next_messages),
+                    request_digest=domain.digest(snapshot(request["result"])),
+                    config_digest=store.config_digest(),
+                    send_digest=send_digest(next_messages),
+                    request_snapshot=snapshot(request["result"]),
+                    config_snapshot=store.config_snapshot(),
+                    approval_version=claimed["approval_version"],
+                    step=claimed["step"] + 1,
+                    tool_history=next_history,
+                )
+                return {"kind": "pending", "pending": next_pending}
+            output = _parse_output(
+                {"notes": decision["notes"]},
+                "observe",
+                request["result"],
+                claimed["payload"],
+                history,
+            )
+            output["_meta"] = {
+                "provider": "byok",
+                "model": settings["model_name"],
+                "tools": [item["tool"] for item in history],
+                "steps": claimed["step"],
+            }
+            run = store.finish_pending(
+                claimed,
+                output,
+                model=settings["model_name"],
+                latency_ms=result.latency_ms,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+            )
+            return {"kind": "run", "run": run}
+
         output = parse_remote(result.content, claimed["capability"], request["result"], claimed["payload"])
         output["_meta"] = {
             "provider": "byok",
@@ -284,19 +445,15 @@ def confirm(store: Any, pending: dict[str, Any], request: dict[str, Any]) -> dic
             "tools": ["read_request", "read_policy", "read_approvals"]
             + (["read_execution_receipt"] if claimed["payload"].get("output") else []),
         }
-        run = store.save_run(
-            request["id"],
-            claimed["capability"],
-            claimed["payload"],
+        run = store.finish_pending(
+            claimed,
             output,
-            provider="byok",
             model=settings["model_name"],
             latency_ms=result.latency_ms,
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
         )
-        store.complete_pending(claimed["id"])
-        return run
+        return {"kind": "run", "run": run}
     except (model.ModelError, AIError, ValueError) as exc:
-        store.fail_pending(claimed["id"], str(exc))
+        store.fail_pending(claimed["id"], str(exc), claimed.get("claim_token", ""))
         raise

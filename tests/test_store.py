@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -8,10 +9,26 @@ from app import domain
 from app.store import Store
 
 
-def _pending(store, request_id="a" * 12, ttl=600):
+def _record(store):
+    payload = {
+        "action": "批量发送续费提醒",
+        "requester": "agent-sales",
+        "recipients": "120",
+        "template": "renewal-reminder-v3",
+        "risk": "high",
+        "context": "面向 30 天内到期客户，周二 10:00 发送，已配置退订链接和频控。",
+        "evidence": "名单抽样 20 条通过；模板由品牌组复核；退订率基线 0.4%。",
+    }
+    return store.save(domain.KIND, payload, domain.create(payload))
+
+
+def _pending(store, request_id=None, ttl=600):
+    item = store.get(request_id) if request_id else None
+    if not item:
+        item = _record(store)
     messages = [{"role": "user", "content": "hello"}]
     return store.create_pending(
-        request_id=request_id,
+        request_id=item["id"],
         capability="judge",
         payload={},
         messages=messages,
@@ -22,6 +39,7 @@ def _pending(store, request_id="a" * 12, ttl=600):
         send_digest=domain.digest(messages),
         request_snapshot={"action": "send"},
         config_snapshot=store.config_snapshot(),
+        approval_version=item["approval_version"],
         ttl_seconds=ttl,
     )
 
@@ -40,10 +58,11 @@ class StoreTest(unittest.TestCase):
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             record_columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_pending)")}
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
         self.assertIn("updated_at", record_columns)
+        self.assertIn("approval_version", record_columns)
         self.assertTrue(
-            {"request_digest", "config_digest", "send_digest", "attempted_at"} <= pending_columns
+            {"request_digest", "config_digest", "send_digest", "attempted_at", "step", "tool_history", "approval_version", "claim_token"} <= pending_columns
         )
 
     def test_upgrades_legacy_records_table(self):
@@ -63,7 +82,7 @@ class StoreTest(unittest.TestCase):
         store = Store(legacy)
         with store._db() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
         self.assertEqual(store.get("old")["id"], "old")
 
     def test_settings_encrypt_key_and_never_return_plaintext(self):
@@ -153,6 +172,106 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(self.store.cancel_pending(pending["id"], pending["request_id"]))
         self.assertFalse(self.store.cancel_pending(pending["id"], pending["request_id"]))
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "cancelled")
+
+    def test_concurrent_different_roles_both_commit(self):
+        item = _record(self.store)
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def approve(reviewer, role):
+            barrier.wait()
+            try:
+                outcomes.append(
+                    self.store.act_request(
+                        item["id"],
+                        "approve",
+                        {"reviewer": reviewer, "role": role, "note": "已核对名单、模板、退订和发送窗口。"},
+                    )
+                )
+            except ValueError as exc:
+                outcomes.append(exc)
+
+        threads = [
+            threading.Thread(target=approve, args=("security-li", "security")),
+            threading.Thread(target=approve, args=("owner-wang", "owner")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        final = self.store.get(item["id"])
+        self.assertEqual(final["result"]["status"], "approved")
+        self.assertEqual(len(final["result"]["approvals"]), 2)
+        self.assertEqual({a["role"] for a in final["result"]["approvals"]}, {"security", "owner"})
+        self.assertEqual(len(final["result"]["receipt"]), 64)
+
+    def test_concurrent_same_role_only_one_wins(self):
+        item = _record(self.store)
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def approve(reviewer):
+            barrier.wait()
+            try:
+                outcomes.append(
+                    self.store.act_request(
+                        item["id"],
+                        "approve",
+                        {"reviewer": reviewer, "role": "security", "note": "已核对名单、模板、退订和发送窗口。"},
+                    )
+                )
+            except ValueError as exc:
+                outcomes.append(exc)
+
+        threads = [threading.Thread(target=approve, args=(name,)) for name in ("security-li", "security-zhao")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        final = self.store.get(item["id"])
+        self.assertEqual(final["result"]["status"], "review")
+        self.assertEqual(len(final["result"]["approvals"]), 1)
+        self.assertEqual(sum(isinstance(item, ValueError) for item in outcomes), 1)
+
+    def test_concurrent_approve_and_reject_never_overwrite(self):
+        item = _record(self.store)
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def decide(action, reviewer, role, note):
+            barrier.wait()
+            try:
+                outcomes.append(self.store.act_request(item["id"], action, {"reviewer": reviewer, "role": role, "note": note}))
+            except ValueError as exc:
+                outcomes.append(exc)
+
+        threads = [
+            threading.Thread(target=decide, args=("approve", "security-li", "security", "已核对名单与退订配置。")),
+            threading.Thread(target=decide, args=("reject", "owner-wang", "owner", "名单抽样不足，退回补充。")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        final = self.store.get(item["id"])
+        self.assertIn(final["result"]["status"], {"review", "approved", "rejected"})
+        if final["result"]["status"] in {"approved", "rejected"}:
+            self.assertEqual(len(final["result"]["receipt"]), 64)
+            self.assertTrue(all(a["at"] for a in final["result"]["approvals"]))
+        else:
+            self.assertEqual(len(final["result"]["approvals"]), 1)
+
+    def test_memo_cannot_overwrite_closed_receipt(self):
+        item = _record(self.store)
+        closed = self.store.act_request(
+            item["id"],
+            "reject",
+            {"reviewer": "security-li", "role": "security", "note": "名单抽样不足，退回补充。"},
+        )
+        receipt = closed["result"]["receipt"]
+        with self.assertRaises(ValueError):
+            self.store.save_memo_request(item["id"], {"memo": "迟到的摘要", "run_id": "r"})
+        self.assertEqual(self.store.get(item["id"])["result"]["receipt"], receipt)
 
     def test_record_run_and_dashboard(self):
         result = domain.create(

@@ -46,6 +46,7 @@ def _public(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["payload"] = json.loads(data["payload"])
     data["result"] = json.loads(data["result"])
+    data["approval_version"] = int(data.get("approval_version") or data["result"].get("approval_version", 0))
     return data
 
 
@@ -92,14 +93,84 @@ class Store:
             conn.commit()
         return self.get(rid)
 
-    def update_result(self, rid: str, result: dict[str, Any]) -> dict[str, Any] | None:
+    def update_result(
+        self,
+        rid: str,
+        result: dict[str, Any],
+        *,
+        expected_version: int,
+    ) -> dict[str, Any] | None:
         with self._db() as conn:
-            conn.execute(
-                "UPDATE records SET result = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(result, ensure_ascii=False), _now(), rid),
+            cursor = conn.execute(
+                "UPDATE records SET result = ?, updated_at = ?, approval_version = approval_version + 1 "
+                "WHERE id = ? AND approval_version = ?",
+                (json.dumps(result, ensure_ascii=False), _now(), rid, expected_version),
             )
             conn.commit()
+            if cursor.rowcount != 1:
+                raise ValueError("审批记录在提交前发生变化，请刷新后重试")
         return self.get(rid)
+
+    def act_request(self, rid: str, action: str, form: dict[str, Any]) -> dict[str, Any]:
+        """Read, validate, append the decision, close and write receipt in one write transaction."""
+        from . import domain
+
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM records WHERE id = ? AND kind = ?", (rid, domain.KIND)).fetchone()
+            if not row:
+                raise ValueError("审批请求不存在")
+            item = _public(row)
+            version = int(item["approval_version"])
+            result = domain.act(item, action, form)
+            cursor = conn.execute(
+                "UPDATE records SET result = ?, updated_at = ?, approval_version = approval_version + 1 "
+                "WHERE id = ? AND approval_version = ?",
+                (json.dumps(result, ensure_ascii=False), _now(), rid, version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("审批记录在提交前发生变化，请刷新后重试")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        updated = self.get(rid)
+        if not updated:
+            raise ValueError("审批请求不存在")
+        return updated
+
+    def save_memo_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
+        from . import domain
+
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM records WHERE id = ? AND kind = ?", (rid, domain.KIND)).fetchone()
+            if not row:
+                raise ValueError("审批请求不存在")
+            item = _public(row)
+            version = int(item["approval_version"])
+            result = domain.save_memo(item, form)
+            cursor = conn.execute(
+                "UPDATE records SET result = ?, updated_at = ?, approval_version = approval_version + 1 "
+                "WHERE id = ? AND approval_version = ?",
+                (json.dumps(result, ensure_ascii=False), _now(), rid, version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("审批记录在提交前发生变化，请刷新后重试")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        updated = self.get(rid)
+        if not updated:
+            raise ValueError("审批请求不存在")
+        return updated
 
     def get(self, rid: str) -> dict[str, Any] | None:
         with self._db() as conn:
@@ -131,24 +202,30 @@ class Store:
         }
 
     # ---- settings --------------------------------------------------------
-    def _settings_raw(self) -> dict[str, str]:
-        with self._db() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-        return {row["key"]: row["value"] for row in rows}
-
-    def get_settings(self) -> dict[str, Any]:
-        raw = self._settings_raw()
+    def _settings_from_raw(self, raw: dict[str, str]) -> tuple[dict[str, Any], str]:
         values: dict[str, Any] = dict(DEFAULT_SETTINGS)
         for key in DEFAULT_SETTINGS:
             if key in raw:
                 values[key] = raw[key]
         for key in ("timeout_seconds", "max_output_tokens", "daily_limit"):
             values[key] = int(values[key])
+        values["settings_generation"] = int(raw.get("settings_generation", "0") or 0)
         ciphertext = raw.get("api_key_ciphertext", "")
+        api_key = security.decrypt_secret(ciphertext, self.key_path) if ciphertext else ""
         values["api_key_saved"] = bool(ciphertext)
-        values["api_key_fingerprint"] = (
-            hashlib.sha256(self.get_api_key().encode("utf-8")).hexdigest()[:12] if ciphertext else ""
-        )
+        values["api_key_fingerprint"] = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if ciphertext else ""
+        return values, api_key
+
+    def _settings_raw(self, conn: sqlite3.Connection | None = None) -> dict[str, str]:
+        if conn is not None:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        else:
+            with self._db() as own:
+                rows = own.execute("SELECT key, value FROM settings").fetchall()
+        return {row["key"]: row["value"] for row in rows}
+
+    def get_settings(self) -> dict[str, Any]:
+        values, _ = self._settings_from_raw(self._settings_raw())
         return values
 
     def save_settings(
@@ -172,23 +249,25 @@ class Store:
         daily_limit = _as_int(values.get("daily_limit", 20), "每日请求上限", 1, 200)
         if mode == "byok" and not model_name:
             raise ValueError("BYOK 模式必须填写模型名")
-        existing_key = bool(self._settings_raw().get("api_key_ciphertext", ""))
-        if mode == "byok" and (clear_key or not (existing_key or api_key.strip())):
-            raise ValueError("BYOK 模式需要保存 API Key")
-
-        updates: dict[str, str] = {
-            "mode": mode,
-            "base_url": base_url.rstrip("/"),
-            "model_name": model_name,
-            "timeout_seconds": str(timeout_seconds),
-            "max_output_tokens": str(max_output_tokens),
-            "daily_limit": str(daily_limit),
-        }
-        if clear_key:
-            updates["api_key_ciphertext"] = ""
-        elif api_key.strip():
-            updates["api_key_ciphertext"] = security.encrypt_secret(api_key.strip(), self.key_path)
         with self._db() as conn:
+            raw = self._settings_raw(conn)
+            existing_key = bool(raw.get("api_key_ciphertext", ""))
+            if mode == "byok" and (clear_key or not (existing_key or api_key.strip())):
+                raise ValueError("BYOK 模式需要保存 API Key")
+            generation = int(raw.get("settings_generation", "0") or 0) + 1
+            updates: dict[str, str] = {
+                "mode": mode,
+                "base_url": base_url.rstrip("/"),
+                "model_name": model_name,
+                "timeout_seconds": str(timeout_seconds),
+                "max_output_tokens": str(max_output_tokens),
+                "daily_limit": str(daily_limit),
+                "settings_generation": str(generation),
+            }
+            if clear_key:
+                updates["api_key_ciphertext"] = ""
+            elif api_key.strip():
+                updates["api_key_ciphertext"] = security.encrypt_secret(api_key.strip(), self.key_path)
             for key, value in updates.items():
                 conn.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
@@ -199,9 +278,10 @@ class Store:
         return self.get_settings()
 
     def get_api_key(self) -> str:
-        raw = self._settings_raw()
-        ciphertext = raw.get("api_key_ciphertext", "")
-        return security.decrypt_secret(ciphertext, self.key_path) if ciphertext else ""
+        values, api_key = self._settings_from_raw(self._settings_raw())
+        if values["api_key_saved"]:
+            return api_key
+        return ""
 
     def config_snapshot(self) -> dict[str, Any]:
         settings = self.get_settings()
@@ -213,6 +293,19 @@ class Store:
             "max_output_tokens": settings["max_output_tokens"],
             "daily_limit": settings["daily_limit"],
             "key_fingerprint": settings["api_key_fingerprint"],
+            "settings_generation": settings["settings_generation"],
+        }
+
+    def _config_snapshot_from_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "mode": settings["mode"],
+            "base_url": settings["base_url"],
+            "model_name": settings["model_name"],
+            "timeout_seconds": settings["timeout_seconds"],
+            "max_output_tokens": settings["max_output_tokens"],
+            "daily_limit": settings["daily_limit"],
+            "key_fingerprint": settings["api_key_fingerprint"],
+            "settings_generation": settings["settings_generation"],
         }
 
     def config_digest(self) -> str:
@@ -220,16 +313,6 @@ class Store:
 
     def key_fingerprint(self) -> str:
         return self.get_settings()["api_key_fingerprint"]
-
-    def remote_attempts_today(self) -> int:
-        today = datetime.now(timezone.utc).date().isoformat()
-        with self._db() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS count FROM ai_pending "
-                "WHERE provider = 'byok' AND attempted_at IS NOT NULL AND substr(attempted_at, 1, 10) = ?",
-                (today,),
-            ).fetchone()
-        return int(row["count"] if row else 0)
 
     # ---- pending confirmations ------------------------------------------
     def create_pending(
@@ -246,6 +329,9 @@ class Store:
         send_digest: str,
         request_snapshot: dict[str, Any],
         config_snapshot: dict[str, Any],
+        approval_version: int = 0,
+        step: int = 0,
+        tool_history: list[dict[str, Any]] | None = None,
         ttl_seconds: int = 600,
     ) -> dict[str, Any]:
         rid = uuid.uuid4().hex[:12]
@@ -256,8 +342,8 @@ class Store:
                 "INSERT INTO ai_pending ("
                 "id, request_id, capability, payload, messages, preview, request_json, provider, model, "
                 "status, error, created_at, expires_at, request_digest, config_digest, send_digest, "
-                "request_snapshot, config_snapshot, attempted_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL)",
+                "request_snapshot, config_snapshot, attempted_at, step, tool_history, approval_version, claim_token"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '')",
                 (
                     rid,
                     request_id,
@@ -275,6 +361,9 @@ class Store:
                     send_digest,
                     json.dumps(request_snapshot, ensure_ascii=False),
                     json.dumps(config_snapshot, ensure_ascii=False),
+                    int(step),
+                    json.dumps(tool_history or [], ensure_ascii=False),
+                    int(approval_version),
                 ),
             )
             conn.commit()
@@ -291,20 +380,32 @@ class Store:
         if not row:
             return None
         data = dict(row)
-        for field in ("payload", "messages", "request_json", "request_snapshot", "config_snapshot"):
+        for field in ("payload", "messages", "request_json", "request_snapshot", "config_snapshot", "tool_history"):
             data[field] = json.loads(data[field])
+        data["step"] = int(data.get("step") or 0)
+        data["approval_version"] = int(data.get("approval_version") or 0)
         return data
+
+    def _mark_pending(self, conn: sqlite3.Connection, rid: str, status: str, error: str) -> None:
+        conn.execute(
+            "UPDATE ai_pending SET status=?, error=?, finished_at=?, claim_token='' WHERE id=?",
+            (status, error[:1000], _now(), rid),
+        )
 
     def claim_pending(
         self,
         rid: str,
         request_id: str,
-        daily_limit: int,
+        daily_limit: int | None = None,
         *,
         request_digest: str,
-        config_digest: str,
+        config_digest: str | None = None,
         send_digest: str,
+        approval_version: int | None = None,
     ) -> dict[str, Any]:
+        """Atomically bind the pending request to the current config, Key, approval version and budget."""
+        from . import domain
+
         conn = self._conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -316,21 +417,35 @@ class Store:
             if row["status"] != "pending":
                 raise ValueError(f"待确认请求状态为 {row['status']}，不能重复确认")
             if row["expires_at"] < _now():
-                conn.execute(
-                    "UPDATE ai_pending SET status='expired', finished_at=? WHERE id=?",
-                    (_now(), rid),
-                )
+                self._mark_pending(conn, rid, "expired", "待确认请求已过期")
                 conn.commit()
                 raise ValueError("待确认请求已过期，请重新生成")
-            if (
-                row["request_digest"] != request_digest
-                or row["config_digest"] != config_digest
-                or row["send_digest"] != send_digest
-            ):
-                conn.execute(
-                    "UPDATE ai_pending SET status='stale', error=?, finished_at=? WHERE id=?",
-                    ("审批请求、配置或发送内容在确认前发生变化", _now(), rid),
-                )
+            record = conn.execute(
+                "SELECT * FROM records WHERE id = ? AND kind = ?", (request_id, domain.KIND)
+            ).fetchone()
+            if not record:
+                raise ValueError("审批请求不存在")
+            raw_settings = self._settings_raw(conn)
+            settings, api_key = self._settings_from_raw(raw_settings)
+            current_config = self._config_snapshot_from_settings(settings)
+            current_config_digest = _digest(current_config)
+            current_version = int(record["approval_version"] or 0)
+            pending_version = int(row["approval_version"] or 0)
+            reasons = []
+            if row["request_digest"] != request_digest:
+                reasons.append("审批请求内容")
+            if row["config_digest"] != current_config_digest:
+                reasons.append("模型配置或 Key")
+            if config_digest is not None and config_digest != current_config_digest:
+                reasons.append("确认时配置")
+            if row["send_digest"] != send_digest:
+                reasons.append("发送内容")
+            if pending_version != current_version or record["approval_version"] != current_version:
+                reasons.append("审批版本")
+            if approval_version is not None and approval_version != current_version:
+                reasons.append("审批版本")
+            if reasons:
+                self._mark_pending(conn, rid, "stale", "确认前发生变化：" + "、".join(dict.fromkeys(reasons)))
                 conn.commit()
                 raise ValueError("审批请求、配置或发送内容已变化，原确认作废")
             today = datetime.now(timezone.utc).date().isoformat()
@@ -339,38 +454,125 @@ class Store:
                 "WHERE provider='byok' AND attempted_at IS NOT NULL AND substr(attempted_at,1,10)=?",
                 (today,),
             ).fetchone()["count"]
-            if int(count) >= daily_limit:
+            limit = int(settings["daily_limit"] if daily_limit is None else daily_limit)
+            if int(count) >= limit:
                 raise ValueError("今日 BYOK 请求次数已达上限")
             now = _now()
+            token = uuid.uuid4().hex
             conn.execute(
-                "UPDATE ai_pending SET status='running', started_at=?, attempted_at=? WHERE id=?",
-                (now, now, rid),
+                "UPDATE ai_pending SET status='running', started_at=?, attempted_at=?, claim_token=? "
+                "WHERE id=? AND status='pending'",
+                (now, now, token, rid),
             )
+            conn.commit()
+            claimed = dict(row)
+            claimed["claim_token"] = token
+            claimed["api_key"] = api_key
+            claimed["settings"] = settings
+            claimed["config_snapshot"] = current_config
+            claimed["config_digest"] = current_config_digest
+            claimed["approval_version"] = pending_version
+            for field in ("payload", "messages", "request_json", "request_snapshot", "tool_history"):
+                claimed[field] = json.loads(claimed[field])
+            claimed["step"] = int(claimed.get("step") or 0)
+            return claimed
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _assert_claim_current(
+        self,
+        conn: sqlite3.Connection,
+        claimed: dict[str, Any],
+    ) -> None:
+        from . import domain
+
+        row = conn.execute("SELECT * FROM ai_pending WHERE id=?", (claimed["id"],)).fetchone()
+        if not row or row["status"] != "running" or row["claim_token"] != claimed["claim_token"]:
+            raise ValueError("模型请求已被取消、重复确认或状态已变化")
+        record = conn.execute(
+            "SELECT * FROM records WHERE id=? AND kind=?", (claimed["request_id"], domain.KIND)
+        ).fetchone()
+        if not record:
+            raise ValueError("审批请求已不存在")
+        raw_settings = self._settings_raw(conn)
+        settings, _ = self._settings_from_raw(raw_settings)
+        current_config_digest = _digest(self._config_snapshot_from_settings(settings))
+        if current_config_digest != claimed["config_digest"]:
+            raise ValueError("模型配置或 Key 在模型返回前发生变化，结果未写入")
+        if int(record["approval_version"] or 0) != int(claimed["approval_version"]):
+            raise ValueError("审批状态在模型返回前发生变化，结果未写入")
+
+    def finish_pending(
+        self,
+        claimed: dict[str, Any],
+        output: dict[str, Any],
+        *,
+        model: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]:
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_claim_current(conn, claimed)
+            except ValueError as exc:
+                self._mark_pending(conn, claimed["id"], "superseded", str(exc))
+                conn.commit()
+                raise
+            run_id = uuid.uuid4().hex[:12]
+            conn.execute(
+                "INSERT INTO ai_runs (id, request_id, capability, input, output, provider, model, "
+                "latency_ms, input_tokens, output_tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'byok', ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    claimed["request_id"],
+                    claimed["capability"],
+                    json.dumps(claimed["payload"], ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    model,
+                    max(0, latency_ms),
+                    max(0, input_tokens),
+                    max(0, output_tokens),
+                    _now(),
+                ),
+            )
+            cursor = conn.execute(
+                "UPDATE ai_pending SET status='completed', finished_at=?, claim_token='' "
+                "WHERE id=? AND status='running' AND claim_token=?",
+                (_now(), claimed["id"], claimed["claim_token"]),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("模型请求已被取消或重复确认，结果未写入")
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         finally:
             conn.close()
-        pending = self.get_pending(rid, request_id)
-        if not pending:
-            raise ValueError("待确认请求不存在")
-        return pending
+        run = self.get_run(run_id)
+        if not run:
+            raise ValueError("AI 运行写入失败")
+        return run
 
-    def complete_pending(self, rid: str) -> None:
+    def fail_pending(self, rid: str, error: str, token: str = "") -> None:
         with self._db() as conn:
-            conn.execute(
-                "UPDATE ai_pending SET status='completed', finished_at=? WHERE id=?",
-                (_now(), rid),
-            )
-            conn.commit()
-
-    def fail_pending(self, rid: str, error: str) -> None:
-        with self._db() as conn:
-            conn.execute(
-                "UPDATE ai_pending SET status='failed', error=?, finished_at=? WHERE id=?",
-                (error[:1000], _now(), rid),
-            )
+            if token:
+                conn.execute(
+                    "UPDATE ai_pending SET status='failed', error=?, finished_at=?, claim_token='' "
+                    "WHERE id=? AND status='running' AND claim_token=?",
+                    (error[:1000], _now(), rid, token),
+                )
+            else:
+                conn.execute(
+                    "UPDATE ai_pending SET status='failed', error=?, finished_at=? WHERE id=?",
+                    (error[:1000], _now(), rid),
+                )
             conn.commit()
 
     def cancel_pending(self, rid: str, request_id: str) -> bool:

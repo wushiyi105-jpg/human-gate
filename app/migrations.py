@@ -1,14 +1,15 @@
 """Dependency-free, versioned SQLite migrations for Human Gate.
 
-Version 1 is the original ``records`` table.  Version 2 adds update metadata,
-AI runs, confirmation requests and local settings without dropping old rows.
+Version 1 is the original ``records`` table. Version 2 adds AI runs, confirmation
+requests and local settings. Version 3 adds approval versions and stepwise model
+tool confirmation without dropping old rows.
 """
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 2
+LATEST = 3
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -67,6 +68,16 @@ PENDING_BIND_COLUMNS = (
     ("attempted_at", "TEXT"),
 )
 
+VERSION3_COLUMNS = {
+    "records": (("approval_version", "INTEGER NOT NULL DEFAULT 0"),),
+    "ai_pending": (
+        ("step", "INTEGER NOT NULL DEFAULT 0"),
+        ("tool_history", "TEXT NOT NULL DEFAULT '[]'"),
+        ("approval_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("claim_token", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -100,6 +111,16 @@ def migrate(conn: sqlite3.Connection) -> int:
         _ensure_column(conn, "records", "updated_at", "TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_pending_attempted ON ai_pending(attempted_at)")
         _record(conn, 2)
+    if 3 not in applied:
+        for table, columns in VERSION3_COLUMNS.items():
+            for column, definition in columns:
+                _ensure_column(conn, table, column, definition)
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('settings_generation','0',?)",
+            (_now(),),
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_pending_status ON ai_pending(status, created_at)")
+        _record(conn, 3)
     return LATEST
 
 

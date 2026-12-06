@@ -71,7 +71,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;backgroun
 @media(prefers-reduced-motion:reduce){{*{{scroll-behavior:auto!important;transition:none!important}}}}
 </style></head><body>
 <header class="topbar"><div class="topbar-inner"><a class="brand" href="/app"><span class="brand-mark">HG</span><span>Human Gate<small>HUMAN APPROVAL DESK</small></span></a><nav>{nav}</nav></div></header>
-<main class="wrap">{body}<div class="footer"><span>Human Gate 0.2.0 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
+<main class="wrap">{body}<div class="footer"><span>Human Gate 0.3.0 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
 
 
 def status_badge(status: str) -> str:
@@ -100,7 +100,7 @@ def landing() -> str:
 <section class="landing-section grid grid-3">
 <div class="feature"><b>按风险分流</b><p class="small muted">低风险一人放行，中风险需要复核说明，高风险强制安全与业务双人会签。</p></div>
 <div class="feature"><b>不是橡皮图章</b><p class="small muted">申请人与审批人分离，同一审批人不能重复会签，拒绝必须有理由。</p></div>
-<div class="feature"><b>可复核的关闭</b><p class="small muted">每次决定保留独立摘要；最终状态生成不可篡改的请求回执，可导出 JSON。</p></div>
+<div class="feature"><b>可复核的关闭</b><p class="small muted">每次决定保留独立摘要；关闭时生成可复核的内容摘要回执，可导出 JSON。它能比对内容是否一致，但不是签名，也不证明身份已认证。</p></div>
 </section>
 <section class="landing-section card"><div class="grid grid-2"><div><div class="eyebrow">Four AI moves</div><h2>判断、解释、生成、观察，围绕同一道闸门。</h2><p class="muted">本地规则先算出风险、会签人数和缺项；接入自己的模型后，助手只解释已有证据，不替人按下批准。</p></div><div class="stack small"><div><b>判断</b> · 是否可进入会签或执行</div><div><b>解释</b> · 为什么需要这些审批人</div><div><b>生成</b> · 可编辑的审批摘要与检查清单</div><div><b>观察</b> · 读取请求、政策与决定，规划下一步</div></div></div></section>'''
     return layout("人工审批闸门", body)
@@ -118,7 +118,7 @@ def workbench(items: list[dict[str, Any]], counts: dict[str, int], message: str 
 <div class="card" style="margin-top:16px"><h2>最近记录</h2>{recent_html}</div></section>
 <aside class="stack"><div class="card dark"><div class="eyebrow" style="color:#f0ae6f">Gate rule</div><h2>高风险必须双人会签</h2><p class="small" style="color:#d9d0c2">安全与业务负责人各批准一次。申请智能体不能自己批准，也不能用同一个审批人补第二次。</p><div class="mono" style="color:#f0ae6f">2 approvals · separation of duties</div></div>
 <div class="card"><h3>AI 助手</h3><p class="small muted">默认本地规则运行，不联网。模型设置保存后，预览确认才会发送请求。</p><a class="small" href="/app/settings/ai">打开模型设置 →</a></div>
-<div class="card"><h3>导出与回执</h3><p class="small muted">每个请求可导出完整 JSON；关闭后的回执包含请求摘要、政策和全部人工决定。</p></div></aside></div>'''
+<div class="card"><h3>导出与回执</h3><p class="small muted">每个请求可导出完整 JSON；关闭后的回执是内容摘要，用于比对，不防篡改，也不表示身份已认证。</p></div></aside></div>'''
     return layout("决策台", body, active="app")
 
 
@@ -221,7 +221,8 @@ def detail_page(
 <div class="export" style="margin-top:14px"><a class="small" href="/app/requests/{esc(item["id"])}/export">导出完整 JSON ↗</a></div></div>
 <div class="card" style="margin-top:16px"><h2>检查项</h2>{checks}</div>{decide}{memo}</div>
 <aside class="stack"><div class="card"><h3>会签记录</h3>{approvals}<div style="height:12px"></div><div class="timeline">{timeline}</div></div>
-<div class="card"><h3>AI 审批助手</h3><p class="small muted">默认本地规则。BYOK 模式下点击后先进入预览，确认才发送。</p><div class="ai-grid">{ai_buttons}</div></div>
+<div class="card"><h3>身份与回执边界</h3><p class="small muted">审批人与角色由表单自填，本应用没有认证或可信角色来源；申请人与审批人分离只比较输入字符串。SHA-256 回执是内容摘要，可重算比对，不能单独证明不可篡改或真实授权。</p><p class="small muted">复核：导出 JSON 后重算 <span class="mono">request.result.receipt_payload</span> 的 canonical JSON，与 <span class="mono">request.result.receipt</span> 比对。</p></div>
+<div class="card"><h3>AI 审批助手</h3><p class="small muted">默认本地规则。BYOK 模式下点击后先进入预览，确认才发送；观察能力每一步只执行一个登记的只读工具，逐次确认。</p><div class="ai-grid">{ai_buttons}</div></div>
 <div class="card"><h3>最近 AI 运行</h3>{runs_html(item, runs)}</div></aside></div>'''
     return layout(f"审批 {item['id']}", body, active="requests")
 
@@ -267,7 +268,9 @@ def pending_page(pending: dict[str, Any], item: dict[str, Any], error: str = "")
     request_json = json.dumps(pending["request_json"], ensure_ascii=False, indent=2)
     body = f'''<div class="page-head"><div><div class="eyebrow">Confirmation required</div><h1>确认一次模型请求</h1><p class="muted">这是唯一会发送数据的步骤。核对预览后再确认。</p></div>{status_badge("pending")}</div>
 {_notice(error, "error")}<div class="detail-grid"><div class="card"><h2>{esc(capability_label(pending["capability"]))} · {esc(item["result"]["action"])}</h2><p>{esc(pending["preview"])}</p><div class="meta-list"><div><span>供应商目的地</span><b class="mono">{esc(pending["request_json"].get("endpoint", ""))}</b></div><div><span>模型</span><b>{esc(pending["request_json"].get("model", ""))}</b></div><div><span>待确认 ID</span><b class="mono">{esc(pending["id"])}</b></div><div><span>过期时间</span><b>{esc(pending["expires_at"])}</b></div></div>
-<p class="small muted">发送内容包括审批请求快照和只读工具结果。API Key 不在预览中，也不会写入页面或导出。</p><div class="export"><form method="post" action="/ai/pending/{esc(pending["id"])}/confirm"><button type="submit" class="dark">确认并发送</button></form><form method="post" action="/ai/pending/{esc(pending["id"])}/cancel"><button type="submit" class="secondary">取消</button></form></div></div>
+<p class="small muted">发送内容包括审批请求快照和只读工具结果。API Key 不在预览中，也不会写入页面或导出。</p>
+<p class="small muted">步骤 {int(pending.get("step", 0)) + 1} / 4；当前只执行一个登记的工具，完成后若未结束，会生成下一次确认，不会连续自动外发。</p>
+<p class="small muted">已观察：{esc("、".join(item.get("tool", "") for item in pending.get("tool_history", [])) or "尚无")}。审批人身份为表单自填，回执仅为内容摘要。</p><div class="export"><form method="post" action="/ai/pending/{esc(pending["id"])}/confirm"><button type="submit" class="dark">确认并发送</button></form><form method="post" action="/ai/pending/{esc(pending["id"])}/cancel"><button type="submit" class="secondary">取消</button></form></div></div>
 <aside class="card"><h3>请求结构</h3><pre>{esc(request_json)}</pre></aside></div>'''
     return layout("确认模型请求", body, active="ai")
 
@@ -288,7 +291,7 @@ def run_page(run: dict[str, Any], item: dict[str, Any], message: str = "", error
 
 def help_page() -> str:
     body = '''<div class="page-head"><div><div class="eyebrow">Help / boundary</div><h1>怎么使用</h1><p class="muted">Human Gate 是本地单人审批工作台，不是自动发送器。</p></div></div>
-<div class="grid grid-2"><div class="card"><h2>一条完整路径</h2><ol class="small"><li>新建审批，填写动作、规模、模板、风险与依据。</li><li>系统按风险生成会签人数和角色；高风险需要安全与业务负责人各一次。</li><li>审批人填写身份、角色和说明，提交后才写回执。</li><li>用 AI 判断、解释、生成审批摘要，或观察下一步；正式决定仍由人做。</li><li>导出 JSON，保留请求、决定、时间线和回执。</li></ol></div><div class="card"><h2>明确未做</h2><p class="small muted">没有真实邮件发送、真实模型默认调用、读屏测试、完整 WCAG 审计、多租户权限、后台驻留调度或生产级通知。</p><p class="small muted">模型设置只用用户自己的 Key；没有 Key 时保持本地规则，页面不会偷偷联网。</p></div></div>'''
+<div class="grid grid-2"><div class="card"><h2>一条完整路径</h2><ol class="small"><li>新建审批，填写动作、规模、模板、风险与依据。</li><li>系统按风险生成会签人数和角色；高风险需要安全与业务负责人各一次。</li><li>审批人填写身份、角色和说明，提交后才写回执。</li><li>用 AI 判断、解释、生成审批摘要，或观察下一步；正式决定仍由人做。</li><li>导出 JSON，保留请求、决定、时间线和回执。</li></ol></div><div class="card"><h2>明确未做</h2><p class="small muted">没有真实邮件发送、真实模型默认调用、读屏测试、完整 WCAG 审计、多租户权限、后台驻留调度或生产级通知。</p><p class="small muted">模型设置只用用户自己的 Key；没有 Key 时保持本地规则，页面不会偷偷联网。</p><p class="small muted">审批人与角色是表单自填，不是企业 SSO；申请人与审批人分离只比较字符串。回执是 SHA-256 内容摘要，可复算比对，不宣称防篡改或真实授权。</p></div></div>'''
     return layout("帮助", body, active="help")
 
 

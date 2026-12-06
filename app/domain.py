@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Human Gate"
 TAGLINE = "把高风险客户沟通送上人工闸门，按风险会签，留下可复核的决定与回执。"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 KIND = "approval_request"
 
 CAPABILITIES = [
@@ -190,6 +190,15 @@ def _checks(result: dict[str, Any]) -> list[dict[str, Any]]:
             blocking=result["status"] == "pending",
         ),
         _check(
+            "roles",
+            "必需角色覆盖",
+            set(policy["roles"]) <= {item["role"] for item in approvals},
+            "缺角色：" + "、".join(sorted(set(policy["roles"]) - {item["role"] for item in approvals}))
+            if set(policy["roles"]) - {item["role"] for item in approvals}
+            else "安全与业务角色均已覆盖",
+            blocking=result["status"] == "pending",
+        ),
+        _check(
             "separation",
             "申请与审批分离",
             all(item["reviewer"].casefold() != result["requester"].casefold() for item in approvals),
@@ -210,8 +219,8 @@ def _summary(result: dict[str, Any]) -> str:
     return f"{result['action']}：{approved}/{required} 会签 / {STATUS_LABEL[result['status']]}"
 
 
-def _receipt(result: dict[str, Any], issued_at: str) -> str:
-    payload = {
+def receipt_payload(result: dict[str, Any], issued_at: str) -> dict[str, Any]:
+    return {
         "version": VERSION,
         "request_digest": result["request_digest"],
         "policy": result["policy"],
@@ -227,8 +236,18 @@ def _receipt(result: dict[str, Any], issued_at: str) -> str:
             for item in result["approvals"]
         ],
         "issued_at": issued_at,
+        "boundary": {
+            "identity_authenticated": False,
+            "separation_basis": "self_reported_string_only",
+            "digest_kind": "sha256_content_digest_for_comparison",
+            "tamper_proof": False,
+        },
     }
-    return digest(payload)
+
+
+def _receipt(result: dict[str, Any], issued_at: str) -> tuple[str, dict[str, Any]]:
+    payload = receipt_payload(result, issued_at)
+    return digest(payload), payload
 
 
 def create(payload: dict[str, Any], existing: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -263,7 +282,9 @@ def create(payload: dict[str, Any], existing: list[dict[str, Any]] | None = None
         **core,
         "status": "pending",
         "approvals": [],
+        "approval_version": 0,
         "receipt": None,
+        "receipt_payload": None,
         "memo": "",
         "timeline": [{"kind": "created", "at": now, "actor": requester, "text": "提交人工审批"}],
         "summary": "",
@@ -292,6 +313,8 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
         raise ValueError(f"当前风险级别只接受角色：{allowed}")
     if any(item["reviewer"].casefold() == reviewer.casefold() for item in result["approvals"]):
         raise ValueError("同一审批人不能重复会签")
+    if action == "approve" and any(item["role"] == role for item in result["approvals"]):
+        raise ValueError("该角色已经会签，高风险必须由安全与业务负责人分别批准")
     note = str(form.get("note", "")).strip()
     if action == "reject" and len(note) < 8:
         raise ValueError("拒绝必须填写至少 8 个字符的理由")
@@ -318,9 +341,14 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
     }
     result["approvals"] = result["approvals"] + [decision]
     approvals = [item for item in result["approvals"] if item["decision"] == "approve"]
+    covered_roles = {item["role"] for item in approvals}
+    roles_complete = set(result["policy"]["roles"]) <= covered_roles
+    people_complete = len({item["reviewer"].casefold() for item in approvals}) >= int(
+        result["policy"]["required_approvals"]
+    )
     if action == "reject":
         result["status"] = "rejected"
-    elif len(approvals) >= int(result["policy"]["required_approvals"]):
+    elif roles_complete and people_complete:
         result["status"] = "approved"
     else:
         result["status"] = "review"
@@ -333,7 +361,7 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
         }
     ]
     if result["status"] in ("approved", "rejected"):
-        result["receipt"] = _receipt(result, now)
+        result["receipt"], result["receipt_payload"] = _receipt(result, now)
         result["timeline"].append(
             {
                 "kind": "closed",
@@ -342,6 +370,7 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
                 "text": f"闸门关闭，回执 {result['receipt'][:12]}",
             }
         )
+    result["approval_version"] = int(result.get("approval_version", 0)) + 1
     result["updated_at"] = now
     result["checks"] = _checks(result)
     result["summary"] = _summary(result)
@@ -350,11 +379,14 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
 
 def save_memo(record: dict[str, Any], form: dict[str, Any]) -> dict[str, Any]:
     result = dict(record["result"])
+    if result["status"] in ("approved", "rejected"):
+        raise ValueError("审批已关闭，不能再修改摘要")
     memo = _text(form.get("memo"), "审批摘要", 6000)
     result["memo"] = memo
     result["memo_updated_at"] = _now()
     result["memo_source_run"] = str(form.get("run_id", "")).strip()[:32]
     result["updated_at"] = _now()
+    result["approval_version"] = int(result.get("approval_version", 0)) + 1
     result["timeline"] = result["timeline"] + [
         {"kind": "memo", "at": result["updated_at"], "actor": "审批人", "text": "保存审批摘要草稿"}
     ]
@@ -366,8 +398,11 @@ def _missing(result: dict[str, Any]) -> list[str]:
     missing: list[str] = []
     approvals = [item for item in result["approvals"] if item["decision"] == "approve"]
     need = int(result["policy"]["required_approvals"]) - len(approvals)
-    if result["status"] in ("pending", "review") and need > 0:
+    roles_missing = set(result["policy"]["roles"]) - {item["role"] for item in approvals}
+    if result["status"] in ("pending", "review") and (need > 0 or roles_missing):
         missing.append(f"还差 {need} 位会签")
+        if roles_missing:
+            missing.append("缺角色：" + "、".join(sorted(roles_missing)))
     if result["risk"] == "high" and len(str(result.get("evidence", "")).strip()) < 10:
         missing.append("缺少高风险依据")
     if not result.get("template"):

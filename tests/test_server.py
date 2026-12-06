@@ -7,7 +7,7 @@ import urllib.parse
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from app import server
+from app import domain, server
 from app.store import Store
 
 
@@ -106,6 +106,15 @@ class ServerTest(unittest.TestCase):
         status, body = self.get(f"/app/requests/{request_id}")
         self.assertIn("已放行", body)
         self.assertIn("闸门已关闭", body)
+        status, body = self.get(f"/app/requests/{request_id}/export")
+        data = json.loads(body)
+        receipt = data["request"]["result"]
+        self.assertEqual(len(receipt["receipt"]), 64)
+        self.assertEqual(receipt["receipt_payload"]["boundary"]["tamper_proof"], False)
+        self.assertEqual(
+            receipt["receipt"],
+            domain.digest(receipt["receipt_payload"]),
+        )
 
     def test_export_contains_receipt_and_no_key(self):
         request_id = self.create_request()
@@ -114,6 +123,9 @@ class ServerTest(unittest.TestCase):
         data = json.loads(body)
         self.assertEqual(data["request"]["result"]["status"], "pending")
         self.assertFalse(data["boundary"]["model_sent"])
+        self.assertFalse(data["boundary"]["identity_authenticated"])
+        self.assertFalse(data["boundary"]["receipt_tamper_proof"])
+        self.assertIn("receipt_verification", data["boundary"])
         self.assertNotIn("sk-", body)
 
     def test_local_ai_runs_without_network(self):

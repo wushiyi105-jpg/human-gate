@@ -55,6 +55,34 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(closed["status"], "approved")
         self.assertEqual(len(closed["approvals"]), 2)
 
+    def test_high_risk_rejects_two_security_approvals(self):
+        created = domain.create(payload())
+        first = domain.act(
+            {"id": "a" * 12, "result": created},
+            "approve",
+            {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
+        )
+        with self.assertRaisesRegex(ValueError, "角色"):
+            domain.act(
+                {"id": "a" * 12, "result": first},
+                "approve",
+                {"reviewer": "security-zhao", "role": "security", "note": "第二名安全角色也不够，需要业务负责人。"},
+            )
+
+    def test_high_risk_rejects_two_owner_approvals(self):
+        created = domain.create(payload())
+        first = domain.act(
+            {"id": "a" * 12, "result": created},
+            "approve",
+            {"reviewer": "owner-wang", "role": "owner", "note": "同意在周二窗口执行并监控退订率。"},
+        )
+        with self.assertRaisesRegex(ValueError, "角色"):
+            domain.act(
+                {"id": "a" * 12, "result": first},
+                "approve",
+                {"reviewer": "owner-li", "role": "owner", "note": "第二名业务负责人也不够，需要安全角色。"},
+            )
+
     def test_requester_cannot_approve(self):
         created = domain.create(payload(requester="agent-sales"))
         with self.assertRaises(ValueError):
