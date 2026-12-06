@@ -38,7 +38,7 @@ class DomainTest(unittest.TestCase):
         first = domain.act(
             {"id": "a" * 12, "result": created},
             "approve",
-            {"reviewer": "security-li", "role": "security", "note": "已核对名单与退订配置。"},
+            {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
         )
         self.assertEqual(first["status"], "review")
         with self.assertRaises(ValueError):
@@ -106,7 +106,7 @@ class DomainTest(unittest.TestCase):
         first = domain.act(
             {"id": "a" * 12, "result": pending},
             "approve",
-            {"reviewer": "security-li", "role": "security", "note": "已核对名单与退订配置。"},
+            {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
         )
         second = domain.capability(first, "observe")
         self.assertEqual(second["next_action"], "await_second_approval")
