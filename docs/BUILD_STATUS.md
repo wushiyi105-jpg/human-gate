@@ -1,7 +1,7 @@
 # 构建状态
 
 版本：0.2.0  
-状态：送审前自检，待远端 CI 与 Codex 复审。
+状态：已送审，等待 Codex 整体复审。
 
 ## 已完成
 
@@ -11,12 +11,12 @@
 - UI：10 个页面/路由；1280、390、360 响应式；空态、错误、部分结果与关闭状态。
 - 工程：`pyproject.toml`、`uv.lock`、ruff、两版单元测试、wheel、五 job CI、UI 证据脚本。
 
-## 待远端验证
+## 远端验证
 
-- `lint`：ruff 全绿。
-- `test (3.10)` / `test (3.12)`：单元测试与 JUnit。
-- `wheel`：构建、源码树外安装、CLI `--help`。
-- `ui-evidence`：10 图、manifest、导出 JSON、无横向溢出。
+- 同 SHA CI 五 job 全绿：`lint`、`test (3.10)`、`test (3.12)`、`wheel`、`ui-evidence`。
+- Python 3.10 / 3.12 各 29 例，0 failures、0 errors。
+- wheel 构建、源码树外安装与上传成功。
+- 10 张 Chromium 证据覆盖 1280/390/360，manifest 记录无横向溢出；导出 JSON 与回执哈希已核对。
 
 ## 明确边界
 
