@@ -47,7 +47,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
             if task == "observe":
                 step = int(user.get("step", 0))
                 actions = type(self).observe_actions
-                if step < len(actions):
+                if step < len(actions) and actions[step] != "finish":
                     result = {"action": actions[step], "reason": f"step {step} 选择 {actions[step]}"}
                 else:
                     result = {"action": "finish", "notes": [f"模型候选解释 {step}"]}

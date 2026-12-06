@@ -466,6 +466,9 @@ class Store:
             )
             conn.commit()
             claimed = dict(row)
+            claimed["status"] = "running"
+            claimed["started_at"] = now
+            claimed["attempted_at"] = now
             claimed["claim_token"] = token
             claimed["api_key"] = api_key
             claimed["settings"] = settings
