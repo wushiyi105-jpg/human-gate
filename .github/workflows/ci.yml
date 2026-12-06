@@ -36,12 +36,17 @@ jobs:
           uv run python -m xmlrunner discover -s tests -v --output-file artifacts/junit/test-${{ matrix.python-version }}.xml 2>&1 | tee artifacts/junit/test-${{ matrix.python-version }}.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            {
-              echo "### test (${{ matrix.python-version }}) failed"
-              echo '```'
-              grep -E '^(FAIL|ERROR):|AssertionError|Traceback|Ran [0-9]+ tests|^FAILED' "artifacts/junit/test-${{ matrix.python-version }}.log" | tail -80
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            uv run python - "artifacts/junit/test-${{ matrix.python-version }}.log" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          for match in re.finditer(r"^(?:FAIL|ERROR): .*$", text, re.M):
+              print(f"::error title=failing-test::{match.group(0)}")
+          lines = [line[:300] for line in text.splitlines()[-70:]]
+          print("::error title=traceback-tail::" + "%0A".join(lines).replace("%", "%25"))
+          PY
           fi
           exit "$status"
       - name: Demo flow
@@ -103,3 +108,4 @@ jobs:
           name: ui-evidence
           path: artifacts/ui-evidence
           if-no-files-found: error
+
