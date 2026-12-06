@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 data/
+.human-gate.key
+.ruff_cache/
+dist/
+artifacts/
+*.egg-info/

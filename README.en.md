@@ -1,5 +1,39 @@
 # Human Gate
 
-Minimal runnable slice for Human Gate. See `README.md` for the current scope and commands.
+A human approval gate for high-risk customer communications.
 
-Author: Xiaomi · GitHub @wushiyi105-jpg · 17612850106
+Human Gate turns an agent's pending external action into an approval request, routes it by risk, records each human decision and seals a verifiable receipt when the gate closes.
+
+## 0.2.0
+
+- Bulk customer-email approvals with action, requester, audience size, template version, risk, context and evidence.
+- Risk policy: one operator for low risk, one reviewer for medium, and security plus business-owner sign-off for high risk.
+- Separation of duties: a requester cannot approve their own action; the same reviewer cannot sign twice; rejection needs a written reason.
+- SHA-256 receipt over the request digest, policy, human decisions and closing time.
+- Workbench, request register, create/detail pages, AI audit, BYOK settings, confirmation page and help.
+- Four AI capabilities: judge, explain, generate an editable approval memo, and observe the next step from read-only business tools.
+- Local rules by default; optional BYOK with server-side AES-GCM storage, explicit preview/confirmation, no redirects and bounded responses.
+- Versioned SQLite migration, five-job CI, JUnit on Python 3.10/3.12, wheel and ten browser screenshots.
+
+## Run
+
+```bash
+uv sync --locked
+uv run python -m app.cli demo
+uv run python -m app.cli serve --port 8080
+```
+
+The local workbench is at `http://127.0.0.1:8080`.
+
+## Boundaries
+
+This is a local single-user approval desk, not an email sender. It does not provide multi-tenant permissions, production notifications, screen-reader testing or a full WCAG audit. Reviewer identity is entered locally rather than through enterprise SSO. A real model connection is left for the user to configure with their own key.
+
+## References
+
+- [HumanLayer](https://github.com/humanlayer/humanlayer), Apache-2.0: reference for deterministically gating risky tool calls behind human approval. This repository has its own request model, risk quorum, SQLite receipt and UI.
+- [Temporal approval pattern](https://docs.temporal.io/design-patterns/approval): reference for multi-level approval, per-level decisions and stop-on-rejection. This repository uses SQLite transactions instead of a workflow engine.
+
+No fork or upstream history was imported.
+
+Author: 小米 · GitHub @wushiyi105-jpg · 17612850106

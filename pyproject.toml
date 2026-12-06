@@ -4,14 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "human-gate"
-version = "0.1.0"
-description = "集中人工审批"
+version = "0.2.0"
+description = "高风险客户沟通的人工审批闸门"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["cryptography>=42"]
 authors = [{name = "小米"}]
+
+[project.optional-dependencies]
+ui = ["playwright==1.49.1"]
+dev = ["ruff==0.17.6", "unittest-xml-reporting==3.2.0"]
 
 [project.scripts]
 human-gate = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
