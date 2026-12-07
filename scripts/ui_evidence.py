@@ -21,7 +21,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from app import server
+from app import __version__, server
 from app.store import Store
 
 
@@ -306,7 +306,7 @@ def main() -> None:
         )
         report = {
             "product": "Human Gate",
-            "version": "0.3.1",
+            "version": __version__,
             "request_id": request_id,
             "keyboard_request_id": keyboard_request,
             "runs": runs,
