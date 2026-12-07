@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import re
 import struct
 import tempfile
 import threading
@@ -277,7 +278,7 @@ def main() -> None:
             )
             page.locator('button[type="submit"]').focus()
             page.keyboard.press("Enter")
-            page.wait_for_load_state("networkidle")
+            page.wait_for_url(re.compile(r"/app/requests/[a-f0-9]{12}$"), timeout=15000)
             keyboard_request = page.url.rsplit("/", 1)[-1]
             capture(page, base, f"/app/requests/{keyboard_request}", "13-keyboard-created-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/pending/{pending_one}", "14-pending-step-1280.png", out, 1280, manifest)
