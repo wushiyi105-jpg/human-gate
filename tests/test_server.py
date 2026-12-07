@@ -157,7 +157,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 303)
         status, body = self.get("/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "0.3.0")
+        self.assertEqual(json.loads(body)["version"], "0.3.1")
 
     def test_missing_page_is_404(self):
         status, body = self.get("/app/requests/000000000000")

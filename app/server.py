@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from . import ai, domain, model, ui
+from .adapters import SqliteApprovalStore
 from .store import Store
+from .use_cases import ApprovalUseCase
 
 STORE: Store | None = None
 
@@ -18,12 +20,16 @@ def _store() -> Store:
     return STORE
 
 
+def _approvals() -> ApprovalUseCase:
+    return ApprovalUseCase(SqliteApprovalStore(_store()))
+
+
 def _redirect(location: str) -> tuple[int, str, dict[str, str]]:
     return 303, "", {"Location": location}
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "HumanGate/0.2"
+    server_version = "HumanGate/0.3.1"
 
     def _send(self, code: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
         data = body.encode("utf-8")
@@ -207,23 +213,16 @@ class Handler(BaseHTTPRequestHandler):
         form = self._read_form()
         try:
             if path == "/requests/create":
-                result = domain.create(form, existing=store.list(domain.KIND))
-                item = store.save(domain.KIND, form, result)
+                item = _approvals().create(form)
                 return self._respond(*_redirect(f"/app/requests/{item['id']}"))
             match = re.fullmatch(r"/app/requests/([a-f0-9]{12})/act", path)
             if match:
-                item = store.get(match.group(1))
-                if not item or item["kind"] != domain.KIND:
-                    raise ValueError("审批请求不存在")
-                updated = store.act_request(item["id"], form.get("action", ""), form)
+                updated = _approvals().decide(match.group(1), form.get("action", ""), form)
                 return self._respond(*_redirect(f"/app/requests/{updated['id']}"))
             match = re.fullmatch(r"/app/requests/([a-f0-9]{12})/memo", path)
             if match:
-                item = store.get(match.group(1))
-                if not item or item["kind"] != domain.KIND:
-                    raise ValueError("审批请求不存在")
-                store.save_memo_request(item["id"], form)
-                return self._respond(*_redirect(f"/app/requests/{item['id']}?ok=审批摘要已保存"))
+                updated = _approvals().save_memo(match.group(1), form)
+                return self._respond(*_redirect(f"/app/requests/{updated['id']}?ok=审批摘要已保存"))
             match = re.fullmatch(r"/ai/([a-f0-9]{12})/(judge|explain|generate|observe)", path)
             if match:
                 item = store.get(match.group(1))

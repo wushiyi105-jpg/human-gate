@@ -2,20 +2,23 @@
 
 ## 运行路径
 
-浏览器 → `app/server.py`（路由与表单）→ `app/domain.py`（风险、会签、回执纯规则）→ `app/store.py`（SQLite 事务）→ HTML/JSON。
+浏览器 → `app/server.py`（路由与表单）→ `app/use_cases.py`（审批用例）→ `app/ports.py` 的存储端口 → `app/adapters.py`（SQLite 适配器）→ HTML/JSON。
 
-AI 路径：页面 → `app/ai.py`（快照、摘要绑定、确认）→ `app/model.py`（OpenAI 兼容适配器）→ 结构化 JSON → 本机解析与落档。
+AI 路径：页面 → `app/ai.py`（快照、摘要绑定、确认）→ `app/ports.py` 的模型端口 → `app/adapters.py`（OpenAI 兼容 HTTP 适配器）→ 结构化 JSON → 本机解析与落档。测试可用假端口驱动同一用例，不经过网络或真实 Key。
 
 ## 模块
 
 | 模块 | 责任 |
 | --- | --- |
 | `app/domain.py` | 审批请求校验、风险政策、会签、职责分离、检查项、回执、本地四能力 |
+| `app/ports.py` | 审批存储与模型网关的最小 Protocol 接口 |
+| `app/adapters.py` | SQLite 审批存储适配器、HTTP 模型网关适配器 |
+| `app/use_cases.py` | 由存储端口驱动的创建、决定、摘要用例 |
 | `app/store.py` | 记录、设置、pending、AI run、预算计数、Key 密文 |
 | `app/migrations.py` | schema 1→3 原地迁移，不删旧 `records` |
 | `app/security.py` | AES-GCM BYOK 加密；密钥文件数据库同目录，可由环境变量覆盖 |
 | `app/model.py` | Chat Completions 请求、连接检查、拒绝重定向、1 MiB 上限 |
-| `app/ai.py` | 四能力消息、预览、摘要校验、确认、结果 schema 解析 |
+| `app/ai.py` | 四能力消息、单次配置上下文、确认、结果 schema 解析 |
 | `app/ui.py` | 本地设计系统与页面组件 |
 | `app/server.py` | HTTP 路由、表单、导出、错误边界 |
 | `scripts/ui_evidence.py` | CI 合成 HTTP + Chromium 证据 |
@@ -33,6 +36,6 @@ AI 路径：页面 → `app/ai.py`（快照、摘要绑定、确认）→ `app/m
 ## 关键边界
 
 - 模型不直接访问数据库，不拥有状态迁移函数，不返回审批回执。
-- 待确认请求在 `BEGIN IMMEDIATE` 中校验状态、过期、请求摘要、配置代际/Key 指纹、发送摘要、审批版本和 UTC 日预算；模型返回后用 claim token 条件化写入 run 与终态。
-- 观察能力每一步只把一个登记只读工具的结果带入模型；模型选择下一步工具或 finish，页面逐次确认，下一步与缺项由本机重算。
+- 待确认请求在 `BEGIN IMMEDIATE` 中校验状态、过期、审批快照、请求消息、目标端点/模型/参数、配置代际与 Key 指纹、发送摘要、审批版本和 UTC 日预算；预览、请求体和配置摘要来自同一配置上下文。模型返回后只有对应 running claim token 才能条件化写入 run 与终态；重复、迟到或旧 token 不得覆盖。
+- 观察能力每一步只把一个登记只读工具的结果带入模型；模型基于收到的工具结果选择下一步工具或 finish，页面逐次确认，下一步与缺项由本机重算。
 - 没有真实邮件发送、SSO、多租户或后台驻留调度。

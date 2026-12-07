@@ -305,7 +305,7 @@ def main() -> None:
         )
         report = {
             "product": "Human Gate",
-            "version": "0.3.0",
+            "version": "0.3.1",
             "request_id": request_id,
             "keyboard_request_id": keyboard_request,
             "runs": runs,

@@ -15,8 +15,12 @@ class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
     mode = "ok"
     observe_actions: ClassVar[list[str]] = []
+    observe_policy = "fixed"
     delay = 0.0
     authorizations: ClassVar[list[str]] = []
+    last_body: ClassVar[dict[str, object] | None] = None
+    last_path = ""
+    last_auth = ""
 
     def _json(self, code, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -30,6 +34,9 @@ class SyntheticModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
+        type(self).last_body = body
+        type(self).last_path = self.path
+        type(self).last_auth = self.headers.get("Authorization", "")
         type(self).authorizations.append(self.headers.get("Authorization", ""))
         if type(self).delay:
             time.sleep(type(self).delay)
@@ -46,11 +53,26 @@ class SyntheticModel(BaseHTTPRequestHandler):
             task = user["task"]
             if task == "observe":
                 step = int(user.get("step", 0))
-                actions = type(self).observe_actions
-                if step < len(actions) and actions[step] != "finish":
-                    result = {"action": actions[step], "reason": f"step {step} 选择 {actions[step]}"}
+                if type(self).observe_policy == "branch":
+                    history = user.get("tool_history") or []
+                    if not history:
+                        action = "read_approvals"
+                    elif history[-1]["tool"] == "read_approvals":
+                        action = "read_policy" if not history[-1]["result"] else "finish"
+                    else:
+                        action = "finish"
+                    if action == "finish":
+                        result = {"action": "finish", "notes": [f"模型按观察结束 {step}"]}
+                    else:
+                        result = {"action": action, "reason": f"根据第 {step} 步观察选择 {action}"}
+                elif type(self).observe_policy == "bad":
+                    result = {"action": "delete_all", "reason": "未登记工具"}
                 else:
-                    result = {"action": "finish", "notes": [f"模型候选解释 {step}"]}
+                    actions = type(self).observe_actions
+                    if step < len(actions) and actions[step] != "finish":
+                        result = {"action": actions[step], "reason": f"step {step} 选择 {actions[step]}"}
+                    else:
+                        result = {"action": "finish", "notes": [f"模型候选解释 {step}"]}
             elif task == "judge":
                 result = {"verdict": "review", "reason": "仍缺一位会签", "evidence": ["a"], "route": ["security"]}
             elif task == "explain":
@@ -83,6 +105,30 @@ class SyntheticModel(BaseHTTPRequestHandler):
         return
 
 
+class PausingStore(Store):
+    """Test adapter that can pause at the configuration snapshot boundary."""
+
+    pause_after_config = False
+    config_entered = threading.Event()
+    config_release = threading.Event()
+    pause_step_pending = False
+    step_entered = threading.Event()
+    step_release = threading.Event()
+
+    def config_context(self):
+        context = super().config_context()
+        if self.pause_after_config:
+            self.config_entered.set()
+            self.config_release.wait(5)
+        return context
+
+    def create_pending(self, **kwargs):
+        if self.pause_step_pending and int(kwargs.get("step") or 0) == 1:
+            self.step_entered.set()
+            self.step_release.wait(5)
+        return super().create_pending(**kwargs)
+
+
 class AITest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -98,7 +144,13 @@ class AITest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.store = Store(Path(self.tmp.name) / "app.db")
+        self.store = PausingStore(Path(self.tmp.name) / "app.db")
+        PausingStore.pause_after_config = False
+        PausingStore.pause_step_pending = False
+        PausingStore.config_entered.clear()
+        PausingStore.config_release.clear()
+        PausingStore.step_entered.clear()
+        PausingStore.step_release.clear()
         self.settings = {
             "mode": "byok",
             "base_url": self.base,
@@ -121,8 +173,12 @@ class AITest(unittest.TestCase):
         SyntheticModel.calls = 0
         SyntheticModel.mode = "ok"
         SyntheticModel.observe_actions = []
+        SyntheticModel.observe_policy = "fixed"
         SyntheticModel.delay = 0.0
         SyntheticModel.authorizations = []
+        SyntheticModel.last_body = None
+        SyntheticModel.last_path = ""
+        SyntheticModel.last_auth = ""
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -139,6 +195,67 @@ class AITest(unittest.TestCase):
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("read_request", messages[1]["content"])
         self.assertIn("read_policy", messages[1]["content"])
+
+    def test_confirmed_request_matches_displayed_pending(self):
+        pending = ai.preview(self.store, self.request, "judge")
+        displayed = pending["pending"]["request_json"]
+        outcome = self.confirm_once(pending)
+        self.assertEqual(outcome["kind"], "run")
+        body = SyntheticModel.last_body
+        self.assertIsInstance(body, dict)
+        self.assertTrue(SyntheticModel.last_path.endswith("/chat/completions"))
+        self.assertEqual(body["model"], displayed["model"])
+        self.assertEqual(body["messages"], displayed["messages"])
+        self.assertEqual(body["max_tokens"], displayed["max_tokens"])
+        self.assertEqual(SyntheticModel.last_auth, "Bearer sk-test")
+
+    def test_preview_config_race_is_self_consistent_then_stale_without_send(self):
+        PausingStore.pause_after_config = True
+        result = []
+
+        def preview():
+            result.append(ai.preview(self.store, self.request, "judge"))
+
+        thread = threading.Thread(target=preview)
+        thread.start()
+        self.assertTrue(PausingStore.config_entered.wait(2))
+        self.store.save_settings({**self.settings, "model_name": "other-model"}, api_key="sk-other")
+        PausingStore.config_release.set()
+        thread.join()
+        self.assertTrue(result)
+        pending = result[0]["pending"]
+        self.assertEqual(pending["request_json"]["model"], "test-model")
+        self.assertEqual(pending["config_snapshot"]["model_name"], "test-model")
+        self.assertEqual(pending["config_digest"], domain.digest(pending["config_snapshot"]))
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending, self.request)
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
+    def test_next_step_config_race_is_bound_to_claimed_snapshot(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        PausingStore.pause_step_pending = True
+        result = []
+
+        def confirm():
+            result.append(self.confirm_once(pending))
+
+        thread = threading.Thread(target=confirm)
+        thread.start()
+        self.assertTrue(PausingStore.step_entered.wait(2))
+        self.store.save_settings({**self.settings, "model_name": "other-model"}, api_key="sk-other")
+        PausingStore.step_release.set()
+        thread.join()
+        self.assertTrue(result)
+        next_pending = result[0]["pending"]
+        self.assertEqual(next_pending["request_json"]["model"], "test-model")
+        self.assertEqual(next_pending["config_snapshot"]["model_name"], "test-model")
+        self.assertEqual(next_pending["config_digest"], domain.digest(next_pending["config_snapshot"]))
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, next_pending, self.request)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(self.store.get_pending(next_pending["id"])["status"], "stale")
 
     def test_three_capabilities_confirm_once(self):
         cases = {"judge": {}, "explain": {}, "generate": {}}
@@ -184,6 +301,51 @@ class AITest(unittest.TestCase):
             end1["run"]["output"]["steps"][0]["result"],
             end2["run"]["output"]["steps"][0]["result"],
         )
+
+    def test_observation_branch_uses_received_tool_result(self):
+        SyntheticModel.observe_policy = "branch"
+
+        first_pending = ai.preview(self.store, self.request, "observe")
+        first_step = self.confirm_once(first_pending)
+        self.assertEqual(first_step["kind"], "pending")
+        self.assertEqual([item["tool"] for item in first_step["pending"]["tool_history"]], ["read_approvals"])
+        self.assertEqual(first_step["pending"]["tool_history"][0]["result"], [])
+
+        second_step = ai.confirm(self.store, first_step["pending"], self.request)
+        self.assertEqual(second_step["kind"], "pending")
+        self.assertEqual(
+            [item["tool"] for item in second_step["pending"]["tool_history"]],
+            ["read_approvals", "read_policy"],
+        )
+        final = ai.confirm(self.store, second_step["pending"], self.request)
+        self.assertEqual(final["kind"], "run")
+        self.assertEqual(
+            [item["tool"] for item in final["run"]["output"]["steps"]],
+            ["read_approvals", "read_policy"],
+        )
+
+        self.store.act_request(
+            self.request["id"],
+            "approve",
+            {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
+        )
+        approved_request = self.store.get(self.request["id"])
+        second_pending = ai.preview(self.store, approved_request, "observe")
+        second_first = ai.confirm(self.store, second_pending["pending"], approved_request)
+        self.assertEqual(second_first["kind"], "pending")
+        self.assertTrue(second_first["pending"]["tool_history"][0]["result"])
+        second_final = ai.confirm(self.store, second_first["pending"], approved_request)
+        self.assertEqual(second_final["kind"], "run")
+        self.assertEqual([item["tool"] for item in second_final["run"]["output"]["steps"]], ["read_approvals"])
+        self.assertEqual(SyntheticModel.calls, 5)
+
+    def test_observe_unregistered_tool_is_rejected(self):
+        SyntheticModel.observe_policy = "bad"
+        pending = ai.preview(self.store, self.request, "observe")
+        with self.assertRaises(ai.AIError):
+            self.confirm_once(pending)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
+        self.assertEqual(self.store.list_runs(self.request["id"]), [])
 
     def test_config_aba_invalidates_without_sending(self):
         pending = ai.preview(self.store, self.request, "judge")

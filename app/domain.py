@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Human Gate"
 TAGLINE = "把高风险客户沟通送上人工闸门，按风险会签，留下可复核的决定与回执。"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 KIND = "approval_request"
 
 CAPABILITIES = [

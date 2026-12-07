@@ -5,7 +5,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from app import domain
+from app import domain, model
 from app.store import Store
 
 
@@ -27,21 +27,49 @@ def _pending(store, request_id=None, ttl=600):
     if not item:
         item = _record(store)
     messages = [{"role": "user", "content": "hello"}]
+    context = store.config_context()
+    settings = context["settings"]
+    request_snapshot = domain.snapshot(item["result"])
     return store.create_pending(
         request_id=item["id"],
         capability="judge",
         payload={},
         messages=messages,
         preview="preview",
-        request={"model": "test-model"},
-        request_digest=domain.digest({"request": 1}),
-        config_digest=store.config_digest(),
+        request={
+            "endpoint": model.endpoint(settings["base_url"]),
+            "model": settings["model_name"],
+            "messages": messages,
+            "max_tokens": int(settings["max_output_tokens"]),
+            "timeout": int(settings["timeout_seconds"]),
+        },
+        request_digest=domain.digest(request_snapshot),
+        config_digest=context["config_digest"],
         send_digest=domain.digest(messages),
-        request_snapshot={"action": "send"},
-        config_snapshot=store.config_snapshot(),
+        request_snapshot=request_snapshot,
+        config_snapshot=context["config_snapshot"],
         approval_version=item["approval_version"],
         ttl_seconds=ttl,
     )
+
+
+def _assert_receipt(testcase, item):
+    result = item["result"]
+    testcase.assertEqual(domain.digest(result["receipt_payload"]), result["receipt"])
+    testcase.assertEqual(
+        result["receipt_payload"]["approvals"],
+        [
+            {
+                "reviewer": approval["reviewer"],
+                "role": approval["role"],
+                "decision": approval["decision"],
+                "note": approval["note"],
+                "at": approval["at"],
+            }
+            for approval in result["approvals"]
+        ],
+    )
+    testcase.assertEqual(result["receipt_payload"]["status"], result["status"])
 
 
 class StoreTest(unittest.TestCase):
@@ -124,9 +152,9 @@ class StoreTest(unittest.TestCase):
             p1["id"],
             p1["request_id"],
             1,
-            request_digest=domain.digest({"request": 1}),
-            config_digest=self.store.config_digest(),
-            send_digest=domain.digest(p1["messages"]),
+            request_digest=p1["request_digest"],
+            config_digest=p1["config_digest"],
+            send_digest=p1["send_digest"],
         )
         self.assertEqual(claimed["status"], "running")
         self.assertEqual(self.store.remote_attempts_today(), 1)
@@ -135,9 +163,9 @@ class StoreTest(unittest.TestCase):
                 p2["id"],
                 p2["request_id"],
                 1,
-                request_digest=domain.digest({"request": 1}),
-                config_digest=self.store.config_digest(),
-                send_digest=domain.digest(p2["messages"]),
+                request_digest=p2["request_digest"],
+                config_digest=p2["config_digest"],
+                send_digest=p2["send_digest"],
             )
         self.assertEqual(self.store.get_pending(p2["id"])["status"], "pending")
 
@@ -150,7 +178,7 @@ class StoreTest(unittest.TestCase):
                 20,
                 request_digest="different",
                 config_digest=domain.digest({"config": 1}),
-                send_digest=domain.digest(pending["messages"]),
+                send_digest=pending["send_digest"],
             )
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
@@ -161,9 +189,9 @@ class StoreTest(unittest.TestCase):
                 pending["id"],
                 pending["request_id"],
                 20,
-                request_digest=domain.digest({"request": 1}),
-                config_digest=self.store.config_digest(),
-                send_digest=domain.digest(pending["messages"]),
+                request_digest=pending["request_digest"],
+                config_digest=pending["config_digest"],
+                send_digest=pending["send_digest"],
             )
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "expired")
 
@@ -204,6 +232,12 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(final["result"]["approvals"]), 2)
         self.assertEqual({a["role"] for a in final["result"]["approvals"]}, {"security", "owner"})
         self.assertEqual(len(final["result"]["receipt"]), 64)
+        self.assertTrue(all(isinstance(outcome, dict) for outcome in outcomes))
+        self.assertEqual(
+            {approval["reviewer"] for approval in final["result"]["approvals"]},
+            {"security-li", "owner-wang"},
+        )
+        _assert_receipt(self, final)
 
     def test_concurrent_same_role_only_one_wins(self):
         item = _record(self.store)
@@ -232,6 +266,8 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(final["result"]["status"], "review")
         self.assertEqual(len(final["result"]["approvals"]), 1)
         self.assertEqual(sum(isinstance(item, ValueError) for item in outcomes), 1)
+        self.assertEqual(sum(isinstance(item, dict) for item in outcomes), 1)
+        self.assertIn(final["result"]["approvals"][0]["reviewer"], {"security-li", "security-zhao"})
 
     def test_concurrent_approve_and_reject_never_overwrite(self):
         item = _record(self.store)
@@ -254,12 +290,19 @@ class StoreTest(unittest.TestCase):
         for thread in threads:
             thread.join()
         final = self.store.get(item["id"])
-        self.assertIn(final["result"]["status"], {"review", "approved", "rejected"})
-        if final["result"]["status"] in {"approved", "rejected"}:
-            self.assertEqual(len(final["result"]["receipt"]), 64)
-            self.assertTrue(all(a["at"] for a in final["result"]["approvals"]))
-        else:
-            self.assertEqual(len(final["result"]["approvals"]), 1)
+        successful = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+        self.assertGreaterEqual(len(successful), 1)
+        self.assertLessEqual(len(successful), 2)
+        self.assertEqual(final["result"]["status"], "rejected")
+        self.assertEqual(len(final["result"]["approvals"]), len(successful))
+        self.assertEqual(final["result"]["approvals"][-1]["decision"], "reject")
+        self.assertEqual(
+            {approval["reviewer"] for approval in final["result"]["approvals"]},
+            {outcome["result"]["approvals"][-1]["reviewer"] for outcome in successful},
+        )
+        self.assertEqual(len(final["result"]["receipt"]), 64)
+        self.assertTrue(all(a["at"] for a in final["result"]["approvals"]))
+        _assert_receipt(self, final)
 
     def test_memo_cannot_overwrite_closed_receipt(self):
         item = _record(self.store)
@@ -272,6 +315,163 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save_memo_request(item["id"], {"memo": "迟到的摘要", "run_id": "r"})
         self.assertEqual(self.store.get(item["id"])["result"]["receipt"], receipt)
+
+    def test_memo_committed_before_close_is_preserved(self):
+        item = _record(self.store)
+        memo = "批准前补充的摘要草稿"
+        self.store.save_memo_request(item["id"], {"memo": memo, "run_id": "run-a"})
+        closed = self.store.act_request(
+            item["id"],
+            "reject",
+            {"reviewer": "security-li", "role": "security", "note": "名单抽样不足，退回补充。"},
+        )
+        self.assertEqual(closed["result"]["memo"], memo)
+        self.assertEqual(closed["result"]["status"], "rejected")
+        self.assertEqual([entry["kind"] for entry in closed["result"]["timeline"]][-2:], ["memo", "decision"])
+        self.assertEqual(closed["result"]["approval_version"], 2)
+        _assert_receipt(self, closed)
+
+    def test_close_before_memo_rejects_memo_and_preserves_receipt(self):
+        item = _record(self.store)
+        closed = self.store.act_request(
+            item["id"],
+            "reject",
+            {"reviewer": "security-li", "role": "security", "note": "名单抽样不足，退回补充。"},
+        )
+        receipt = closed["result"]["receipt"]
+        version = closed["result"]["approval_version"]
+        with self.assertRaises(ValueError):
+            self.store.save_memo_request(item["id"], {"memo": "迟到的摘要", "run_id": "r"})
+        final = self.store.get(item["id"])
+        self.assertEqual(final["result"]["receipt"], receipt)
+        self.assertEqual(final["result"]["approval_version"], version)
+        self.assertEqual(final["result"]["memo"], "")
+        _assert_receipt(self, final)
+
+    def test_memo_and_close_start_together_never_lose_a_success(self):
+        for _ in range(8):
+            item = _record(self.store)
+            barrier = threading.Barrier(2)
+            outcomes = {}
+
+            def save_memo(item_id=item["id"], barrier=barrier, outcomes=outcomes):
+                barrier.wait()
+                try:
+                    outcomes["memo"] = self.store.save_memo_request(
+                        item_id,
+                        {"memo": "并发摘要草稿", "run_id": "run-race"},
+                    )
+                except ValueError as exc:
+                    outcomes["memo"] = exc
+
+            def close(item_id=item["id"], barrier=barrier, outcomes=outcomes):
+                barrier.wait()
+                try:
+                    outcomes["close"] = self.store.act_request(
+                        item_id,
+                        "reject",
+                        {"reviewer": "security-li", "role": "security", "note": "名单抽样不足，退回补充。"},
+                    )
+                except ValueError as exc:
+                    outcomes["close"] = exc
+
+            threads = [threading.Thread(target=save_memo), threading.Thread(target=close)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            final = self.store.get(item["id"])
+            self.assertIsInstance(outcomes["close"], dict)
+            self.assertEqual(final["result"]["status"], "rejected")
+            self.assertEqual(len(final["result"]["approvals"]), 1)
+            if isinstance(outcomes["memo"], dict):
+                self.assertEqual(final["result"]["memo"], "并发摘要草稿")
+                self.assertEqual(final["result"]["approval_version"], 2)
+                self.assertEqual([entry["kind"] for entry in final["result"]["timeline"]][-2:], ["memo", "decision"])
+            else:
+                self.assertIsInstance(outcomes["memo"], ValueError)
+                self.assertEqual(final["result"]["memo"], "")
+                self.assertEqual(final["result"]["approval_version"], 1)
+            _assert_receipt(self, final)
+
+    def test_claim_rejects_tampered_persisted_request(self):
+        pending = _pending(self.store)
+        with self.store._db() as conn:
+            conn.execute(
+                "UPDATE ai_pending SET request_json=? WHERE id=?",
+                (
+                    json.dumps(
+                        {
+                            "endpoint": "http://evil.invalid/v1/chat/completions",
+                            "model": "other",
+                            "messages": [],
+                        }
+                    ),
+                    pending["id"],
+                ),
+            )
+            conn.commit()
+        with self.assertRaises(ValueError):
+            self.store.claim_pending(
+                pending["id"],
+                pending["request_id"],
+                20,
+                request_digest=pending["request_digest"],
+                config_digest=pending["config_digest"],
+                send_digest=pending["send_digest"],
+            )
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
+    def test_stale_token_cannot_supersede_new_claim_and_duplicate_finish_is_inert(self):
+        pending = _pending(self.store)
+        claimed = self.store.claim_pending(
+            pending["id"],
+            pending["request_id"],
+            20,
+            request_digest=pending["request_digest"],
+            config_digest=pending["config_digest"],
+            send_digest=pending["send_digest"],
+        )
+        with self.store._db() as conn:
+            conn.execute("UPDATE ai_pending SET claim_token='new-token' WHERE id=?", (pending["id"],))
+            conn.commit()
+        with self.assertRaises(ValueError):
+            self.store.finish_pending(
+                claimed,
+                {"verdict": "review"},
+                model="test-model",
+                latency_ms=1,
+                input_tokens=1,
+                output_tokens=1,
+            )
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "running")
+        self.assertEqual(self.store.get_pending(pending["id"])["claim_token"], "new-token")
+        self.assertEqual(self.store.list_runs(pending["request_id"]), [])
+
+        fresh = {**claimed, "claim_token": "new-token"}
+        run = self.store.finish_pending(
+            fresh,
+            {"verdict": "review"},
+            model="test-model",
+            latency_ms=1,
+            input_tokens=1,
+            output_tokens=1,
+        )
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "completed")
+        self.assertEqual(len(self.store.list_runs(pending["request_id"])), 1)
+        with self.assertRaises(ValueError):
+            self.store.finish_pending(
+                fresh,
+                {"verdict": "blocked"},
+                model="test-model",
+                latency_ms=1,
+                input_tokens=1,
+                output_tokens=1,
+            )
+        final = self.store.get_pending(pending["id"])
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(self.store.get_run(run["id"])["output"]["verdict"], "review")
+        self.assertEqual(len(self.store.list_runs(pending["request_id"])), 1)
 
     def test_record_run_and_dashboard(self):
         result = domain.create(

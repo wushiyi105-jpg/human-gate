@@ -5,6 +5,8 @@ import re
 from typing import Any
 
 from . import domain, model
+from .adapters import HttpModelGateway
+from .ports import ModelGatewayPort
 
 SYSTEM = (
     "你是 Human Gate 的高风险客户沟通审批助手。你只分析已授权审批请求、政策与人工决定，"
@@ -221,7 +223,8 @@ def preview(
     if capability not in INSTRUCTIONS:
         raise AIError("未知能力")
     payload = payload or {}
-    settings = store.get_settings()
+    context = store.config_context()
+    settings = context["settings"]
     if settings["mode"] != "byok":
         return {"kind": "run", "run": run_local(store, request, capability, payload)}
     messages = messages_for(request["result"], capability, payload)
@@ -236,10 +239,10 @@ def preview(
             preview=preview_text(request["result"], capability, settings),
             request=request_payload,
             request_digest=domain.digest(snapshot(request["result"])),
-            config_digest=store.config_digest(),
+            config_digest=context["config_digest"],
             send_digest=send_digest(messages),
             request_snapshot=snapshot(request["result"]),
-            config_snapshot=store.config_snapshot(),
+            config_snapshot=context["config_snapshot"],
             approval_version=int(request["result"].get("approval_version", 0)),
             step=0,
             tool_history=[],
@@ -334,7 +337,12 @@ def _parse_tool_choice(
     return {"action": action, "reason": str(data.get("reason", ""))[:300]}
 
 
-def confirm(store: Any, pending: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+def confirm(
+    store: Any,
+    pending: dict[str, Any],
+    request: dict[str, Any],
+    gateway: ModelGatewayPort | None = None,
+) -> dict[str, Any]:
     """Claim one confirmed send, execute one bounded step, and conditionally commit its result."""
     claimed = store.claim_pending(
         pending["id"],
@@ -345,8 +353,9 @@ def confirm(store: Any, pending: dict[str, Any], request: dict[str, Any]) -> dic
     )
     settings = claimed["settings"]
     messages = claimed["messages"]
+    active_gateway = gateway or HttpModelGateway()
     try:
-        result = model.complete(
+        result = active_gateway.complete(
             base_url=settings["base_url"],
             api_key=claimed["api_key"],
             model=settings["model_name"],
@@ -403,10 +412,10 @@ def confirm(store: Any, pending: dict[str, Any], request: dict[str, Any]) -> dic
                     preview=preview_text(request["result"], "observe", settings),
                     request=request_for(settings, next_messages),
                     request_digest=domain.digest(snapshot(request["result"])),
-                    config_digest=store.config_digest(),
+                    config_digest=claimed["config_digest"],
                     send_digest=send_digest(next_messages),
                     request_snapshot=snapshot(request["result"]),
-                    config_snapshot=store.config_snapshot(),
+                    config_snapshot=claimed["config_snapshot"],
                     approval_version=claimed["approval_version"],
                     step=claimed["step"] + 1,
                     tool_history=next_history,

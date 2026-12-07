@@ -71,7 +71,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;backgroun
 @media(prefers-reduced-motion:reduce){{*{{scroll-behavior:auto!important;transition:none!important}}}}
 </style></head><body>
 <header class="topbar"><div class="topbar-inner"><a class="brand" href="/app"><span class="brand-mark">HG</span><span>Human Gate<small>HUMAN APPROVAL DESK</small></span></a><nav>{nav}</nav></div></header>
-<main class="wrap">{body}<div class="footer"><span>Human Gate 0.3.0 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
+<main class="wrap">{body}<div class="footer"><span>Human Gate 0.3.1 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
 
 
 def status_badge(status: str) -> str:

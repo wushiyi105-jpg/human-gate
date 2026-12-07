@@ -228,6 +228,24 @@ class Store:
         values, _ = self._settings_from_raw(self._settings_raw())
         return values
 
+    def config_context(self) -> dict[str, Any]:
+        """Read settings once and derive one consistent display/send context.
+
+        The same object is used for the confirmation preview, the request body
+        persisted with the pending row and the configuration digest. A later
+        settings write therefore cannot make the page describe one endpoint
+        while the stored request targets another.
+        """
+        raw = self._settings_raw()
+        settings, api_key = self._settings_from_raw(raw)
+        snapshot = self._config_snapshot_from_settings(settings)
+        return {
+            "settings": settings,
+            "api_key": api_key,
+            "config_snapshot": snapshot,
+            "config_digest": _digest(snapshot),
+        }
+
     def save_settings(
         self,
         values: dict[str, Any],
@@ -441,15 +459,60 @@ class Store:
             current_config_digest = _digest(current_config)
             current_version = int(record["approval_version"] or 0)
             pending_version = int(row["approval_version"] or 0)
+            try:
+                pending_request = json.loads(row["request_json"])
+                pending_messages = json.loads(row["messages"])
+                pending_snapshot = json.loads(row["request_snapshot"])
+                pending_config = json.loads(row["config_snapshot"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                self._mark_pending(conn, rid, "stale", "待确认请求内容损坏")
+                conn.commit()
+                raise ValueError("待确认请求内容损坏，请重新生成") from exc
+            if not isinstance(pending_request, dict) or not isinstance(pending_config, dict):
+                self._mark_pending(conn, rid, "stale", "待确认请求结构损坏")
+                conn.commit()
+                raise ValueError("待确认请求结构损坏，请重新生成")  # noqa: TRY004
+            from . import model as model_module
+
             reasons = []
             if row["request_digest"] != request_digest:
                 reasons.append("审批请求内容")
+            if pending_snapshot != domain.snapshot(dict(record["result"])):
+                reasons.append("审批快照")
             if row["config_digest"] != current_config_digest:
                 reasons.append("模型配置或 Key")
             if config_digest is not None and config_digest != current_config_digest:
                 reasons.append("确认时配置")
+            if pending_config != current_config:
+                reasons.append("持久化配置快照")
+            if pending_config.get("settings_generation") != settings["settings_generation"]:
+                reasons.append("配置代际")
+            if pending_config.get("key_fingerprint") != settings["api_key_fingerprint"]:
+                reasons.append("Key 指纹")
             if row["send_digest"] != send_digest:
                 reasons.append("发送内容")
+            if row["send_digest"] != domain.digest(pending_messages):
+                reasons.append("持久化发送内容")
+            if pending_request.get("messages") != pending_messages:
+                reasons.append("发送消息")
+            if pending_request.get("endpoint") != model_module.endpoint(settings["base_url"]):
+                reasons.append("目标端点")
+            if pending_request.get("model") != settings["model_name"]:
+                reasons.append("目标模型")
+            try:
+                request_max_tokens = int(pending_request.get("max_tokens"))
+            except (TypeError, ValueError):
+                reasons.append("输出上限")
+            else:
+                if request_max_tokens != int(settings["max_output_tokens"]):
+                    reasons.append("输出上限")
+            try:
+                request_timeout = int(pending_request.get("timeout"))
+            except (TypeError, ValueError):
+                reasons.append("超时参数")
+            else:
+                if request_timeout != int(settings["timeout_seconds"]):
+                    reasons.append("超时参数")
             if pending_version != current_version or record["approval_version"] != current_version:
                 reasons.append("审批版本")
             if approval_version is not None and approval_version != current_version:
@@ -469,11 +532,13 @@ class Store:
                 raise ValueError("今日 BYOK 请求次数已达上限")
             now = _now()
             token = uuid.uuid4().hex
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE ai_pending SET status='running', started_at=?, attempted_at=?, claim_token=? "
                 "WHERE id=? AND status='pending'",
                 (now, now, token, rid),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("待确认请求已被其他确认领取")
             conn.commit()
             claimed = dict(row)
             claimed["status"] = "running"
@@ -534,7 +599,14 @@ class Store:
             try:
                 self._assert_claim_current(conn, claimed)
             except ValueError as exc:
-                self._mark_pending(conn, claimed["id"], "superseded", str(exc))
+                # Only the exact running claim may transition to superseded.
+                # A late or duplicate completion must not overwrite a completed
+                # row, nor a different valid claim that now owns the token.
+                conn.execute(
+                    "UPDATE ai_pending SET status='superseded', error=?, finished_at=?, claim_token='' "
+                    "WHERE id=? AND status='running' AND claim_token=?",
+                    (str(exc)[:1000], _now(), claimed["id"], claimed["claim_token"]),
+                )
                 conn.commit()
                 raise
             run_id = uuid.uuid4().hex[:12]

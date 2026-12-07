@@ -4,7 +4,7 @@ A human approval gate for high-risk customer communications.
 
 Human Gate turns an agent's pending external action into an approval request, routes it by risk, records each human decision and seals a verifiable receipt when the gate closes.
 
-## 0.3.0
+## 0.3.1
 
 - Bulk customer-email approvals with action, requester, audience size, template version, risk, context and evidence.
 - Risk policy: one operator for low risk, one reviewer for medium, and security plus business-owner sign-off for high risk.
