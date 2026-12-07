@@ -329,6 +329,11 @@ def confirm(
     gateway: ModelGatewayPort | None = None,
 ) -> dict[str, Any]:
     """Claim one confirmed send, execute one bounded step, and conditionally commit its result."""
+    if pending.get("status") == "completed":
+        recovered = store.recover_confirmation(pending["id"], request["id"])
+        if recovered:
+            return recovered
+        raise ValueError("该确认已完成，但没有可恢复的下一步或结果")
     claimed = store.claim_pending(
         pending["id"],
         request["id"],
@@ -373,14 +378,6 @@ def confirm(
                         "tool": decision["action"],
                     },
                 }
-                store.finish_pending(
-                    claimed,
-                    step_output,
-                    model=settings["model_name"],
-                    latency_ms=result.latency_ms,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                )
                 next_history = history + [{"tool": decision["action"], "result": observation}]
                 next_messages = messages_for(
                     request["result"],
@@ -389,23 +386,32 @@ def confirm(
                     next_history,
                     claimed["step"] + 1,
                 )
-                next_pending = store.create_pending(
-                    request_id=request["id"],
-                    capability="observe",
-                    payload=claimed["payload"],
-                    messages=next_messages,
-                    preview=preview_text(request["result"], "observe", settings),
-                    request=request_for(settings, next_messages),
-                    request_digest=domain.digest(snapshot(request["result"])),
-                    config_digest=claimed["config_digest"],
-                    send_digest=send_digest(next_messages),
-                    request_snapshot=snapshot(request["result"]),
-                    config_snapshot=claimed["config_snapshot"],
-                    approval_version=claimed["approval_version"],
-                    step=claimed["step"] + 1,
-                    tool_history=next_history,
+                next_pending = {
+                    "request_id": request["id"],
+                    "capability": "observe",
+                    "payload": claimed["payload"],
+                    "messages": next_messages,
+                    "preview": preview_text(request["result"], "observe", settings),
+                    "request": request_for(settings, next_messages),
+                    "request_digest": domain.digest(snapshot(request["result"])),
+                    "config_digest": claimed["config_digest"],
+                    "send_digest": send_digest(next_messages),
+                    "request_snapshot": snapshot(request["result"]),
+                    "config_snapshot": claimed["config_snapshot"],
+                    "approval_version": claimed["approval_version"],
+                    "step": claimed["step"] + 1,
+                    "tool_history": next_history,
+                }
+                saved = store.finish_pending_and_create_next(
+                    claimed,
+                    step_output,
+                    model=settings["model_name"],
+                    latency_ms=result.latency_ms,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                    next_pending=next_pending,
                 )
-                return {"kind": "pending", "pending": next_pending}
+                return {"kind": "pending", "pending": saved["pending"]}
             output = _parse_output(
                 {"notes": decision["notes"]},
                 "observe",

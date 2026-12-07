@@ -86,11 +86,24 @@ class StoreTest(unittest.TestCase):
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             record_columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_pending)")}
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertIn("updated_at", record_columns)
         self.assertIn("approval_version", record_columns)
         self.assertTrue(
-            {"request_digest", "config_digest", "send_digest", "attempted_at", "step", "tool_history", "approval_version", "claim_token"} <= pending_columns
+            {
+                "request_digest",
+                "config_digest",
+                "send_digest",
+                "attempted_at",
+                "step",
+                "tool_history",
+                "approval_version",
+                "claim_token",
+                "run_id",
+                "previous_pending_id",
+                "next_pending_id",
+            }
+            <= pending_columns
         )
 
     def test_upgrades_legacy_records_table(self):
@@ -110,7 +123,7 @@ class StoreTest(unittest.TestCase):
         store = Store(legacy)
         with store._db() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertEqual(store.get("old")["id"], "old")
 
     def test_settings_encrypt_key_and_never_return_plaintext(self):

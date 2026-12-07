@@ -4,7 +4,7 @@ A human approval gate for high-risk customer communications.
 
 Human Gate turns an agent's pending external action into an approval request, routes it by risk, records each human decision and seals a verifiable receipt when the gate closes.
 
-## 0.3.1
+## 0.3.2
 
 - Bulk customer-email approvals with action, requester, audience size, template version, risk, context and evidence.
 - Risk policy: one operator for low risk, one reviewer for medium, and security plus business-owner sign-off for high risk.
@@ -13,7 +13,7 @@ Human Gate turns an agent's pending external action into an approval request, ro
 - Workbench, request register, create/detail pages, AI audit, BYOK settings, confirmation page and help.
 - Four AI capabilities: judge, explain, generate an editable approval memo, and observe through bounded read-only tools. Each observe step needs its own confirmation.
 - Local rules by default; optional BYOK with server-side AES-GCM storage, explicit preview/confirmation, no redirects and bounded responses.
-- Versioned SQLite migration to schema 3, five-job CI, JUnit on Python 3.10/3.12, wheel and 16 browser evidence items.
+- Versioned SQLite migration to schema 4, five-job CI, JUnit on Python 3.10/3.12, wheel and 16 browser evidence items.
 
 ## Run
 

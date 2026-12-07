@@ -190,6 +190,12 @@ class Handler(BaseHTTPRequestHandler):
                 item = store.get(pending["request_id"])
                 if not item:
                     return self._send(404, ui.error_page("审批请求不存在。"))
+                if pending["status"] == "completed":
+                    recovered = store.recover_confirmation(pending["id"], pending["request_id"])
+                    if recovered and recovered["kind"] == "pending":
+                        return self._respond(*_redirect(f"/app/ai/pending/{recovered['pending']['id']}"))
+                    if recovered and recovered["kind"] == "run":
+                        return self._respond(*_redirect(f"/app/ai/runs/{recovered['run']['id']}"))
                 return self._send(200, ui.pending_page(pending, item, error=query.get("error", "")))
             match = re.fullmatch(r"/app/ai/runs/([a-f0-9]{12})", path)
             if match:

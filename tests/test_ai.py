@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import time
@@ -122,11 +123,11 @@ class PausingStore(Store):
             self.config_release.wait(5)
         return context
 
-    def create_pending(self, **kwargs):
-        if self.pause_step_pending and int(kwargs.get("step") or 0) == 1:
+    def finish_pending_and_create_next(self, claimed, output, **kwargs):
+        if self.pause_step_pending and int(kwargs.get("next_pending", {}).get("step") or 0) == 1:
             self.step_entered.set()
             self.step_release.wait(5)
-        return super().create_pending(**kwargs)
+        return super().finish_pending_and_create_next(claimed, output, **kwargs)
 
 
 class AITest(unittest.TestCase):
@@ -232,14 +233,17 @@ class AITest(unittest.TestCase):
         self.assertEqual(SyntheticModel.calls, 0)
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
-    def test_next_step_config_race_is_bound_to_claimed_snapshot(self):
+    def test_next_step_config_race_rejects_before_atomic_commit(self):
         SyntheticModel.observe_actions = ["read_approvals", "finish"]
         pending = ai.preview(self.store, self.request, "observe")
         PausingStore.pause_step_pending = True
         result = []
 
         def confirm():
-            result.append(self.confirm_once(pending))
+            try:
+                result.append(self.confirm_once(pending))
+            except ValueError as exc:
+                result.append(exc)
 
         thread = threading.Thread(target=confirm)
         thread.start()
@@ -247,15 +251,35 @@ class AITest(unittest.TestCase):
         self.store.save_settings({**self.settings, "model_name": "other-model"}, api_key="sk-other")
         PausingStore.step_release.set()
         thread.join()
-        self.assertTrue(result)
-        next_pending = result[0]["pending"]
-        self.assertEqual(next_pending["request_json"]["model"], "test-model")
-        self.assertEqual(next_pending["config_snapshot"]["model_name"], "test-model")
-        self.assertEqual(next_pending["config_digest"], domain.digest(next_pending["config_snapshot"]))
-        with self.assertRaises(ValueError):
-            ai.confirm(self.store, next_pending, self.request)
         self.assertEqual(SyntheticModel.calls, 1)
-        self.assertEqual(self.store.get_pending(next_pending["id"])["status"], "stale")
+        self.assertTrue(result and isinstance(result[0], ValueError))
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "superseded")
+        self.assertEqual(self.store.list_runs(self.request["id"]), [])
+        self.assertEqual(self.store.list_pending(self.request["id"]), [])
+
+    def test_next_pending_rejects_config_change_without_sending(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        first = self.confirm_once(ai.preview(self.store, self.request, "observe"))
+        self.assertEqual(first["kind"], "pending")
+        self.store.save_settings({**self.settings, "model_name": "other-model"}, api_key="sk-other")
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, first["pending"], self.request)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(self.store.get_pending(first["pending"]["id"])["status"], "stale")
+
+    def test_next_pending_rejects_approval_change_without_sending(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        first = self.confirm_once(ai.preview(self.store, self.request, "observe"))
+        self.assertEqual(first["kind"], "pending")
+        self.store.act_request(
+            self.request["id"],
+            "approve",
+            {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
+        )
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, first["pending"], self.request)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(self.store.get_pending(first["pending"]["id"])["status"], "stale")
 
     def test_three_capabilities_confirm_once(self):
         cases = {"judge": {}, "explain": {}, "generate": {}}
@@ -285,6 +309,77 @@ class AITest(unittest.TestCase):
         self.assertEqual([item["tool"] for item in final["run"]["output"]["steps"]], ["read_approvals"])
         self.assertEqual(final["run"]["output"]["model_notes"], ["模型候选解释 1"])
         self.assertTrue(final["run"]["output"]["authoritative"])
+
+    def test_step_save_and_next_pending_are_atomic(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        conn = sqlite3.connect(self.store.path)
+        try:
+            with conn:
+                conn.execute(
+                    "CREATE TRIGGER injected_next_failure BEFORE INSERT ON ai_pending "
+                    "WHEN NEW.step = 1 BEGIN SELECT RAISE(ABORT, 'injected next insert'); END"
+                )
+        finally:
+            conn.close()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.confirm_once(pending)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
+        self.assertEqual(self.store.list_runs(self.request["id"]), [])
+        self.assertEqual(self.store.list_pending(self.request["id"]), [])
+
+    def test_restart_recovers_completed_step_and_next_pending_without_send(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        first = self.confirm_once(pending)
+        self.assertEqual(first["kind"], "pending")
+        original_id = pending["pending"]["id"]
+        next_id = first["pending"]["id"]
+
+        restarted = Store(self.store.path)
+        completed = restarted.get_pending(original_id)
+        self.assertEqual(completed["status"], "completed")
+        resumed = ai.confirm(restarted, completed, self.request)
+        self.assertEqual(resumed["kind"], "pending")
+        self.assertEqual(resumed["pending"]["id"], next_id)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(len(restarted.list_runs(self.request["id"])), 1)
+        self.assertEqual(restarted.get_pending(original_id)["next_pending_id"], next_id)
+
+    def test_duplicate_completed_observe_confirmation_returns_same_run(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        first = self.confirm_once(pending)
+        final = ai.confirm(self.store, first["pending"], self.request)
+        self.assertEqual(final["kind"], "run")
+        duplicate = ai.confirm(self.store, self.store.get_pending(first["pending"]["id"]), self.request)
+        self.assertEqual(duplicate["kind"], "run")
+        self.assertEqual(duplicate["run"]["id"], final["run"]["id"])
+        self.assertEqual(SyntheticModel.calls, 2)
+        self.assertEqual(len(self.store.list_runs(self.request["id"])), 2)
+
+    def test_concurrent_recovery_returns_same_next_without_send(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        first = self.confirm_once(pending)
+        original_id = pending["pending"]["id"]
+        next_id = first["pending"]["id"]
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def resume():
+            barrier.wait()
+            outcomes.append(ai.confirm(self.store, self.store.get_pending(original_id), self.request))
+
+        threads = [threading.Thread(target=resume) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual({item["pending"]["id"] for item in outcomes}, {next_id})
+        self.assertEqual(len(self.store.list_runs(self.request["id"])), 1)
 
     def test_two_observations_drive_different_tool_paths(self):
         SyntheticModel.observe_actions = ["read_policy", "finish"]

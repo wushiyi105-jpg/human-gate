@@ -2,14 +2,15 @@
 
 Version 1 is the original ``records`` table. Version 2 adds AI runs, confirmation
 requests and local settings. Version 3 adds approval versions and stepwise model
-tool confirmation without dropping old rows.
+tool confirmation without dropping old rows. Version 4 links a completed step to
+its run and the next confirmation, making interruption recovery explicit.
 """
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 3
+LATEST = 4
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -78,6 +79,14 @@ VERSION3_COLUMNS = {
     ),
 }
 
+VERSION4_COLUMNS = {
+    "ai_pending": (
+        ("run_id", "TEXT NOT NULL DEFAULT ''"),
+        ("previous_pending_id", "TEXT NOT NULL DEFAULT ''"),
+        ("next_pending_id", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -121,6 +130,13 @@ def migrate(conn: sqlite3.Connection) -> int:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_pending_status ON ai_pending(status, created_at)")
         _record(conn, 3)
+    if 4 not in applied:
+        for column, definition in VERSION4_COLUMNS["ai_pending"]:
+            _ensure_column(conn, "ai_pending", column, definition)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_pending_next ON ai_pending(next_pending_id)"
+        )
+        _record(conn, 4)
     return LATEST
 
 
