@@ -366,6 +366,7 @@ class AITest(unittest.TestCase):
         completed = subprocess.run(
             [sys.executable, "-c", script],
             cwd=root,
+            check=False,
             capture_output=True,
             text=True,
             timeout=30,
