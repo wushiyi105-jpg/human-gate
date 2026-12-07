@@ -327,7 +327,7 @@ class StoreTest(unittest.TestCase):
         )
         self.assertEqual(closed["result"]["memo"], memo)
         self.assertEqual(closed["result"]["status"], "rejected")
-        self.assertEqual([entry["kind"] for entry in closed["result"]["timeline"]][-2:], ["memo", "decision"])
+        self.assertEqual([entry["kind"] for entry in closed["result"]["timeline"]][-3:], ["memo", "decision", "closed"])
         self.assertEqual(closed["result"]["approval_version"], 2)
         _assert_receipt(self, closed)
 
@@ -387,7 +387,10 @@ class StoreTest(unittest.TestCase):
             if isinstance(outcomes["memo"], dict):
                 self.assertEqual(final["result"]["memo"], "并发摘要草稿")
                 self.assertEqual(final["result"]["approval_version"], 2)
-                self.assertEqual([entry["kind"] for entry in final["result"]["timeline"]][-2:], ["memo", "decision"])
+                self.assertEqual(
+                    [entry["kind"] for entry in final["result"]["timeline"]][-3:],
+                    ["memo", "decision", "closed"],
+                )
             else:
                 self.assertIsInstance(outcomes["memo"], ValueError)
                 self.assertEqual(final["result"]["memo"], "")
