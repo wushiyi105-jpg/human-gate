@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -346,6 +348,33 @@ class AITest(unittest.TestCase):
         self.assertEqual(SyntheticModel.calls, 1)
         self.assertEqual(len(restarted.list_runs(self.request["id"])), 1)
         self.assertEqual(restarted.get_pending(original_id)["next_pending_id"], next_id)
+
+    def test_fresh_process_recovers_completed_step_from_sqlite(self):
+        SyntheticModel.observe_actions = ["read_approvals", "finish"]
+        pending = ai.preview(self.store, self.request, "observe")
+        first = self.confirm_once(pending)
+        original_id = pending["pending"]["id"]
+        next_id = first["pending"]["id"]
+        root = Path(__file__).resolve().parents[1]
+        script = (
+            "import json\n"
+            "from app.store import Store\n"
+            f"store = Store({json.dumps(str(self.store.path))})\n"
+            f"result = store.recover_confirmation({json.dumps(original_id)}, {json.dumps(self.request['id'])})\n"
+            "print(json.dumps(result, ensure_ascii=True))\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        recovered = json.loads(completed.stdout)
+        self.assertEqual(recovered["kind"], "pending")
+        self.assertEqual(recovered["pending"]["id"], next_id)
+        self.assertEqual(SyntheticModel.calls, 1)
 
     def test_duplicate_completed_observe_confirmation_returns_same_run(self):
         SyntheticModel.observe_actions = ["read_approvals", "finish"]
