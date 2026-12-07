@@ -125,6 +125,26 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def snapshot(result: dict[str, Any]) -> dict[str, Any]:
+    """Canonical approval content used by preview, persistence and confirmation."""
+    return {
+        "action": result["action"],
+        "requester": result["requester"],
+        "recipients": result["recipients"],
+        "template": result["template"],
+        "risk": result["risk"],
+        "context": result["context"],
+        "evidence": result.get("evidence", ""),
+        "policy": result["policy"],
+        "status": result["status"],
+        "approvals": result.get("approvals", []),
+        "checks": result.get("checks", []),
+        "receipt": result.get("receipt"),
+        "memo": result.get("memo", ""),
+        "request_digest": result.get("request_digest", ""),
+    }
+
+
 def _text(value: Any, label: str, limit: int, *, minimum: int = 1) -> str:
     text = str(value or "").strip()
     if len(text) < minimum:

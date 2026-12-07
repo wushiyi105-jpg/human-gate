@@ -50,22 +50,7 @@ class AIError(ValueError):
 
 
 def snapshot(result: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "action": result["action"],
-        "requester": result["requester"],
-        "recipients": result["recipients"],
-        "template": result["template"],
-        "risk": result["risk"],
-        "context": result["context"],
-        "evidence": result.get("evidence", ""),
-        "policy": result["policy"],
-        "status": result["status"],
-        "approvals": result.get("approvals", []),
-        "checks": result.get("checks", []),
-        "receipt": result.get("receipt"),
-        "memo": result.get("memo", ""),
-        "request_digest": result.get("request_digest", ""),
-    }
+    return domain.snapshot(result)
 
 
 def _tool_observations(result: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
