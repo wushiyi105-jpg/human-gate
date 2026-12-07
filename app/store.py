@@ -392,6 +392,16 @@ class Store:
             (status, error[:1000], _now(), rid),
         )
 
+    def remote_attempts_today(self) -> int:
+        today = datetime.now(timezone.utc).date().isoformat()
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM ai_pending "
+                "WHERE provider = 'byok' AND attempted_at IS NOT NULL AND substr(attempted_at, 1, 10) = ?",
+                (today,),
+            ).fetchone()
+        return int(row["count"] if row else 0)
+
     def claim_pending(
         self,
         rid: str,
