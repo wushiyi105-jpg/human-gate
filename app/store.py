@@ -477,7 +477,7 @@ class Store:
             reasons = []
             if row["request_digest"] != request_digest:
                 reasons.append("审批请求内容")
-            if pending_snapshot != domain.snapshot(dict(record["result"])):
+            if pending_snapshot != domain.snapshot(json.loads(record["result"])):
                 reasons.append("审批快照")
             if row["config_digest"] != current_config_digest:
                 reasons.append("模型配置或 Key")
