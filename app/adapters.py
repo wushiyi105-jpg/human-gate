@@ -29,6 +29,9 @@ class SqliteApprovalStore:
     def save_memo_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
         return self._store.save_memo_request(rid, form)
 
+    def adopt_analysis_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
+        return self._store.adopt_analysis_request(rid, form)
+
 
 class HttpModelGateway:
     """OpenAI-compatible HTTP model adapter; it is only called after confirmation."""

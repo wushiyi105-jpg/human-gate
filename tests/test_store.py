@@ -332,7 +332,7 @@ class StoreTest(unittest.TestCase):
     def test_memo_committed_before_close_is_preserved(self):
         item = _record(self.store)
         memo = "批准前补充的摘要草稿"
-        self.store.save_memo_request(item["id"], {"memo": memo, "run_id": "run-a"})
+        self.store.save_memo_request(item["id"], {"memo": memo, "manual": "1"})
         closed = self.store.act_request(
             item["id"],
             "reject",
@@ -372,7 +372,7 @@ class StoreTest(unittest.TestCase):
                 try:
                     outcomes["memo"] = self.store.save_memo_request(
                         item_id,
-                        {"memo": "并发摘要草稿", "run_id": "run-race"},
+                        {"memo": "并发手工摘要草稿", "manual": "1"},
                     )
                 except ValueError as exc:
                     outcomes["memo"] = exc

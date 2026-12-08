@@ -29,7 +29,7 @@ def _redirect(location: str) -> tuple[int, str, dict[str, str]]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "HumanGate/0.3.1"
+    server_version = "HumanGate/0.4.0"
 
     def _send(self, code: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
         data = body.encode("utf-8")
@@ -143,14 +143,33 @@ class Handler(BaseHTTPRequestHandler):
                 if not item or item["kind"] != domain.KIND:
                     return self._send(404, ui.error_page("审批请求不存在。"))
                 runs = store.list_runs(item["id"], limit=100)
+                result = item["result"]
+                analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else None
+                source = result.get("memo_source", "")
                 payload = {
                     "product": "Human Gate",
                     "version": domain.VERSION,
                     "exported_at": domain._now(),
                     "request": item,
                     "runs": runs,
+                    "provenance": {
+                        "memo_source": source,
+                        "memo_source_label": result.get("memo_source_label", ""),
+                        "model": result.get("memo_source_model", ""),
+                        "run_id": result.get("memo_source_run", ""),
+                        "analysis_digest": result.get("analysis_digest", ""),
+                        "analysis_ref": domain.analysis_ref(result),
+                        "model_sent": any(run["provider"] == "byok" for run in runs),
+                        "manual_path": source == "manual",
+                        "legacy_unlabelled_memo": bool(result.get("memo") and not source),
+                        "formal_model_package": source == "model" and analysis is not None,
+                        "analysis_package": analysis.get("package") if analysis else None,
+                    },
                     "boundary": {
                         "model_sent": any(run["provider"] == "byok" for run in runs),
+                        "model_can_approve": False,
+                        "model_can_create_reviewer": False,
+                        "manual_summary_is_model_product": False,
                         "real_email_sent": False,
                         "screen_reader_tested": False,
                         "wcag_full_audit": False,
@@ -160,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                         "receipt_kind": "sha256_content_digest_for_comparison",
                         "receipt_tamper_proof": False,
                         "receipt_verification": {
-                            "method": "canonical JSON SHA-256 over request_digest, policy, status, approvals, issued_at and boundary",
+                            "method": "canonical JSON SHA-256 over request_digest, policy, status, approvals, analysis, issued_at and boundary",
                             "fields": "request.result.receipt_payload, request.result.receipt",
                         },
                     },
@@ -220,7 +239,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/requests/create":
                 item = _approvals().create(form)
-                return self._respond(*_redirect(f"/app/requests/{item['id']}"))
+                context = store.config_context()
+                if context["settings"]["mode"] == "byok" and context["api_key"]:
+                    try:
+                        outcome = ai.preview(store, item, "generate")
+                    except (ValueError, ai.AIError) as exc:
+                        return self._respond(
+                            *_redirect(f"/app/requests/{item['id']}?error={quote(str(exc))}")
+                        )
+                    return self._respond(*_redirect(f"/app/ai/pending/{outcome['pending']['id']}"))
+                return self._respond(
+                    *_redirect(
+                        f"/app/requests/{item['id']}?ok="
+                        + quote("已创建；配置 BYOK 模型后生成核心审批分析包")
+                    )
+                )
             match = re.fullmatch(r"/app/requests/([a-f0-9]{12})/act", path)
             if match:
                 updated = _approvals().decide(match.group(1), form.get("action", ""), form)
@@ -228,7 +261,8 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/app/requests/([a-f0-9]{12})/memo", path)
             if match:
                 updated = _approvals().save_memo(match.group(1), form)
-                return self._respond(*_redirect(f"/app/requests/{updated['id']}?ok=审批摘要已保存"))
+                label = "模型审批分析包已采用" if form.get("run_id") else "手工摘要已保存（非模型）"
+                return self._respond(*_redirect(f"/app/requests/{updated['id']}?ok={quote(label)}"))
             match = re.fullmatch(r"/ai/([a-f0-9]{12})/(judge|explain|generate|observe)", path)
             if match:
                 item = store.get(match.group(1))

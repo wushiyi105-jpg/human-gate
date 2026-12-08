@@ -71,7 +71,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;backgroun
 @media(prefers-reduced-motion:reduce){{*{{scroll-behavior:auto!important;transition:none!important}}}}
 </style></head><body>
 <header class="topbar"><div class="topbar-inner"><a class="brand" href="/app"><span class="brand-mark">HG</span><span>Human Gate<small>HUMAN APPROVAL DESK</small></span></a><nav>{nav}</nav></div></header>
-<main class="wrap">{body}<div class="footer"><span>Human Gate 0.3.1 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
+<main class="wrap">{body}<div class="footer"><span>Human Gate 0.4.0 · 本地审批工作台 · 作者：小米</span><span>决定由人做出，回执由系统封存。</span></div></main></body></html>'''
 
 
 def status_badge(status: str) -> str:
@@ -102,7 +102,7 @@ def landing() -> str:
 <div class="feature"><b>不是橡皮图章</b><p class="small muted">申请人与审批人分离，同一审批人不能重复会签，拒绝必须有理由。</p></div>
 <div class="feature"><b>可复核的关闭</b><p class="small muted">每次决定保留独立摘要；关闭时生成可复核的内容摘要回执，可导出 JSON。它能比对内容是否一致，但不是签名，也不证明身份已认证。</p></div>
 </section>
-<section class="landing-section card"><div class="grid grid-2"><div><div class="eyebrow">Four AI moves</div><h2>判断、解释、生成、观察，围绕同一道闸门。</h2><p class="muted">本地规则先算出风险、会签人数和缺项；接入自己的模型后，助手只解释已有证据，不替人按下批准。</p></div><div class="stack small"><div><b>判断</b> · 是否可进入会签或执行</div><div><b>解释</b> · 为什么需要这些审批人</div><div><b>生成</b> · 可编辑的审批摘要与检查清单</div><div><b>观察</b> · 读取请求、政策与决定，规划下一步</div></div></div></section>'''
+<section class="landing-section card"><div class="grid grid-2"><div><div class="eyebrow">Core model path</div><h2>模型形成审批包，程序校验来源，人做最终决定。</h2><p class="muted">模型读取请求、政策与核验材料，产出风险分析、待核验事项和可采用摘要；程序校验 run、请求、版本与包摘要后，由用户显式采用。手工摘要保留但独立标注为非模型。</p></div><div class="stack small"><div><b>审批分析包</b> · 风险、发现、待核验与摘要</div><div><b>程序校验</b> · run 归属、provider、摘要与版本</div><div><b>显式采用</b> · 用户确认后才写回正式产物</div><div><b>可追溯导出</b> · 模型/手工来源、包摘要与 run</div></div></div></section>'''
     return layout("人工审批闸门", body)
 
 
@@ -117,7 +117,7 @@ def workbench(items: list[dict[str, Any]], counts: dict[str, int], message: str 
 <div class="grid grid-2"><section><div class="card"><h2>等待决定</h2><p class="muted small">按风险与最近更新排序。点开一个请求，查看证据、会签进度和回执。</p>{queue_html}</div>
 <div class="card" style="margin-top:16px"><h2>最近记录</h2>{recent_html}</div></section>
 <aside class="stack"><div class="card dark"><div class="eyebrow" style="color:#f0ae6f">Gate rule</div><h2>高风险必须双人会签</h2><p class="small" style="color:#d9d0c2">安全与业务负责人各批准一次。申请智能体不能自己批准，也不能用同一个审批人补第二次。</p><div class="mono" style="color:#f0ae6f">2 approvals · separation of duties</div></div>
-<div class="card"><h3>AI 助手</h3><p class="small muted">默认本地规则运行，不联网。模型设置保存后，预览确认才会发送请求。</p><a class="small" href="/app/settings/ai">打开模型设置 →</a></div>
+<div class="card"><h3>AI 助手</h3><p class="small muted">核心审批分析包必须由 BYOK 模型生成；本地规则只做判断、解释、观察辅助，不产出正式模型包。预览确认后才会发送请求。</p><a class="small" href="/app/settings/ai">打开模型设置 →</a></div>
 <div class="card"><h3>导出与回执</h3><p class="small muted">每个请求可导出完整 JSON；关闭后的回执是内容摘要，用于比对，不防篡改，也不表示身份已认证。</p></div></aside></div>'''
     return layout("决策台", body, active="app")
 
@@ -179,6 +179,48 @@ def new_page(values: dict[str, Any] | None = None, error: str = "") -> str:
     return layout("新建审批", body, active="requests")
 
 
+def _analysis_card(item: dict[str, Any]) -> str:
+    r = item["result"]
+    source = r.get("memo_source", "")
+    if source == "model" and isinstance(r.get("analysis"), dict):
+        ref = domain.analysis_ref(r) or {}
+        package = r["analysis"].get("package") or {}
+        risk = package.get("risk_assessment") or {}
+        findings = "".join(f"<li>{esc(value)}</li>" for value in package.get("findings", []))
+        verify = "".join(f"<li>{esc(value)}</li>" for value in package.get("verification_items", []))
+        checklist = "".join(f"<li>{esc(value)}</li>" for value in package.get("checklist", []))
+        edited = " · 用户编辑过摘要" if ref.get("edited") else ""
+        return f'''<div class="card" style="margin-top:16px"><div class="eyebrow">Core model package</div><h2>{esc(package.get("title") or "模型审批分析包")}</h2>
+<p class="small muted">来源 <b>模型审批分析包</b> · {esc(ref.get("model", ""))} · run <span class="mono">{esc(ref.get("run_id", ""))}</span>{esc(edited)}</p>
+<p class="small">包摘要 <span class="mono">{esc(ref.get("package_digest", ""))}</span></p>
+<h3>风险分析</h3><p class="small"><b>{esc(risk.get("level", ""))}</b> · {esc(risk.get("rationale", ""))}</p>
+<div class="grid grid-2"><div><h3>风险发现</h3><ul class="small">{findings}</ul></div><div><h3>待核验事项</h3><ul class="small">{verify}</ul></div></div>
+<h3>检查清单</h3><ul class="small">{checklist}</ul><h3>采用摘要</h3><pre>{esc(r.get("memo", ""))}</pre></div>'''
+    if source == "manual":
+        manual_form = ""
+        if r.get("status") not in ("approved", "rejected"):
+            manual_form = _manual_form(item, r.get("memo", ""), "替换手工摘要")
+        return f'''<div class="card" style="margin-top:16px"><div class="eyebrow">Manual fallback</div><h2>手工审批摘要（非模型）</h2>
+<div class="notice error">这条摘要没有模型审批包来源，不会被宣称为模型任务成功；导出会标记 <span class="mono">memo_source=manual</span>。</div><pre>{esc(r.get("memo", ""))}</pre>{manual_form}</div>'''
+    if r.get("memo"):
+        manual_form = ""
+        if r.get("status") not in ("approved", "rejected"):
+            manual_form = _manual_form(item, r.get("memo", ""), "标注为手工摘要并保存")
+        return f'''<div class="card" style="margin-top:16px"><div class="eyebrow">Legacy memo</div><h2>历史审批摘要（来源未标注）</h2>
+<div class="notice error">这是升级前保存的摘要，没有模型审批包来源。历史数据保持原样，不批量改写为模型结果；导出会标记为未标注来源。</div><pre>{esc(r.get("memo", ""))}</pre>{manual_form}</div>'''
+    manual_form = _manual_form(item, "")
+    if r.get("status") in ("approved", "rejected"):
+        manual_form = ""
+    return f'''<div class="card" style="margin-top:16px"><div class="eyebrow">Core model package / pending</div><h2>尚未形成核心审批分析包</h2>
+<div class="notice">核心路径是：模型读取请求与政策，形成风险分析、待核验事项和可采用摘要；服务端校验 run 来源与摘要后，由你显式采用。手工摘要仅作为明确标注的备用路径。</div>
+<div class="export"><form method="post" action="/ai/{esc(item["id"])}/generate"><button type="submit" class="dark">生成模型审批分析包</button></form></div>
+{manual_form}</div>'''
+
+
+def _manual_form(item: dict[str, Any], memo: str, label: str = "保存手工摘要（非模型）") -> str:
+    return f'''<details style="margin-top:14px"><summary class="small">无模型时使用手工摘要（明确非模型来源）</summary><form method="post" action="/app/requests/{esc(item["id"])}/memo" style="margin-top:10px"><input type="hidden" name="manual" value="1"><textarea name="memo" rows="6" placeholder="手工填写审批摘要；不会获得模型来源标记">{esc(memo)}</textarea><button type="submit" class="secondary" style="margin-top:8px">{esc(label)}</button></form></details>'''
+
+
 def detail_page(
     item: dict[str, Any],
     runs: list[dict[str, Any]],
@@ -205,12 +247,10 @@ def detail_page(
         else f'<div><form method="post" action="/ai/{esc(item["id"])}/observe" class="ai-form"><textarea name="output" rows="2" placeholder="可选：粘贴下游执行回执" style="min-height:64px;font-size:12px"></textarea><button type="submit">{esc(cap["label"])}</button></form><p class="hint">{esc(cap["hint"])}</p></div>'
         for cap in domain.CAPABILITIES
     )
-    memo = ""
-    if r.get("memo"):
-        memo = f'<div class="card" style="margin-top:16px"><h3>已保存审批摘要</h3><pre>{esc(r["memo"])}</pre></div>'
+    memo = _analysis_card(item)
     decide = ""
     if r.get("status") not in ("approved", "rejected"):
-        decide = f'''<div class="card" style="margin-top:16px"><h2>做决定</h2><p class="small muted">当前角色允许：{esc("、".join(r["policy"]["roles"]))}。说明会写入时间线。</p>
+        decide = f'''<div class="card" style="margin-top:16px"><h2>做决定</h2><p class="small muted">当前角色允许：{esc("、".join(r["policy"]["roles"]))}。说明会写入时间线。采用模型审批包后，导出会保留模型、run 与包摘要；手工摘要会明确标注为非模型。</p>
 <form method="post" action="/app/requests/{esc(item["id"])}/act"><div class="form-grid"><label>审批人<input name="reviewer" required placeholder="你的名字或工号"></label><label>角色<select name="role">{role_options}</select></label><label class="wide">审批说明<textarea name="note" rows="3" placeholder="至少 {r["policy"]["min_note"]} 个字符；拒绝时至少 8 个字符"></textarea></label></div><button type="submit" name="action" value="approve">批准并记录</button><button class="reject" type="submit" name="action" value="reject" style="margin-left:8px">拒绝</button></form></div>'''
     else:
         decide = f'''<div class="card" style="margin-top:16px"><h3>闸门已关闭</h3><p class="small muted">该请求不能再修改决定。回执 <span class="mono">{esc(r.get("receipt") or "")}</span></p></div>'''
@@ -222,7 +262,7 @@ def detail_page(
 <div class="card" style="margin-top:16px"><h2>检查项</h2>{checks}</div>{decide}{memo}</div>
 <aside class="stack"><div class="card"><h3>会签记录</h3>{approvals}<div style="height:12px"></div><div class="timeline">{timeline}</div></div>
 <div class="card"><h3>身份与回执边界</h3><p class="small muted">审批人与角色由表单自填，本应用没有认证或可信角色来源；申请人与审批人分离只比较输入字符串。SHA-256 回执是内容摘要，可重算比对，不能单独证明不可篡改或真实授权。</p><p class="small muted">复核：导出 JSON 后重算 <span class="mono">request.result.receipt_payload</span> 的 canonical JSON，与 <span class="mono">request.result.receipt</span> 比对。</p></div>
-<div class="card"><h3>AI 审批助手</h3><p class="small muted">默认本地规则。BYOK 模式下点击后先进入预览，确认才发送；观察能力每一步只执行一个登记的只读工具，逐次确认。</p><div class="ai-grid">{ai_buttons}</div></div>
+<div class="card"><h3>AI 审批助手</h3><p class="small muted">核心审批分析包只由 BYOK 模型生成，本地规则不产出正式包；判断、解释、观察是辅助能力。点击后先进入预览，确认才发送；观察能力每一步只执行一个登记的只读工具，逐次确认。</p><div class="ai-grid">{ai_buttons}</div></div>
 <div class="card"><h3>最近 AI 运行</h3>{runs_html(item, runs)}</div></aside></div>'''
     return layout(f"审批 {item['id']}", body, active="requests")
 
@@ -260,7 +300,7 @@ def settings_page(settings: dict[str, Any], message: str = "", error: str = "") 
 <form method="post" action="/settings/ai"><label>运行模式<select name="mode"><option value="local"{" selected" if settings["mode"] == "local" else ""}>本地规则（不联网）</option><option value="byok"{" selected" if settings["mode"] == "byok" else ""}>自带模型 Key（BYOK）</option></select></label>
 <div class="form-grid"><label>API Base URL<input name="base_url" value="{esc(settings["base_url"])}" placeholder="https://api.openai.com/v1"></label><label>模型名<input name="model_name" value="{esc(settings["model_name"])}" placeholder="gpt-4o-mini"></label><label>超时（秒）<input name="timeout_seconds" type="number" min="1" max="60" value="{esc(settings["timeout_seconds"])}"></label><label>最大输出 tokens<input name="max_output_tokens" type="number" min="64" max="4000" value="{esc(settings["max_output_tokens"])}"></label><label>每日请求上限<input name="daily_limit" type="number" min="1" max="200" value="{esc(settings["daily_limit"])}"></label><label>API Key<input name="api_key" type="password" autocomplete="new-password" placeholder="留空表示不替换"></label></div>
 <label style="font-weight:500;font-size:12px"><input type="checkbox" name="clear_key" value="1" style="display:inline;width:auto;min-height:auto"> 清除已保存 Key</label><button type="submit" style="margin-top:12px">保存设置</button></form></div>
-<aside class="card dark"><div class="eyebrow" style="color:#f0ae6f">Boundary</div><h2>模型不碰审批权</h2><p class="small" style="color:#d9d0c2">模型只读取已授权快照，生成判断、解释、摘要或下一步候选；批准、拒绝、回执与状态永远由页面上的审批表单写入。</p><div class="stack small" style="color:#e8dfd0"><div>Key 服务端 AES-GCM 加密</div><div>拒绝重定向，响应上限 1 MiB</div><div>确认时校验请求、配置和发送摘要</div><div>默认 local，不发起第三方请求</div></div></aside></div>'''
+<aside class="card dark"><div class="eyebrow" style="color:#f0ae6f">Boundary</div><h2>模型不碰审批权</h2><p class="small" style="color:#d9d0c2">模型读取已授权快照，形成风险分析、待核验事项和可采用摘要；批准、拒绝、回执与状态永远由页面上的审批表单写入。手工摘要会独立标注为非模型。</p><div class="stack small" style="color:#e8dfd0"><div>核心审批包只接受 BYOK 成功 run</div><div>Key 服务端 AES-GCM 加密</div><div>拒绝重定向，响应上限 1 MiB</div><div>确认时校验请求、配置和发送摘要</div><div>采用时重核请求、版本与包摘要</div></div></aside></div>'''
     return layout("模型设置", body, active="settings")
 
 
@@ -280,7 +320,25 @@ def run_page(run: dict[str, Any], item: dict[str, Any], message: str = "", error
     raw = json.dumps(output, ensure_ascii=False, indent=2)
     special = ""
     if run["capability"] == "generate" and output.get("memo"):
-        special = f'''<div class="card" style="margin-top:16px"><h3>保存生成物</h3><p class="small muted">把生成的审批摘要保存到请求，之后可继续编辑和导出。</p><form method="post" action="/app/requests/{esc(item["id"])}/memo"><input type="hidden" name="run_id" value="{esc(run["id"])}"><textarea name="memo" rows="8">{esc(output["memo"])}</textarea><button type="submit" style="margin-top:8px">保存为审批摘要</button></form></div>'''
+        package = output
+        risk = package.get("risk_assessment") or {}
+        findings = "".join(f"<li>{esc(value)}</li>" for value in package.get("findings", []))
+        verify = "".join(f"<li>{esc(value)}</li>" for value in package.get("verification_items", []))
+        checklist = "".join(f"<li>{esc(value)}</li>" for value in package.get("checklist", []))
+        meta = output.get("_meta") or {}
+        already = item["result"].get("memo_source") == "model"
+        if already:
+            adoption = '<div class="notice ok">该请求已经采用模型审批分析包；不会覆盖已有正式模型产物。</div>'
+        elif not (risk and package.get("verification_items")):
+            adoption = '<div class="notice error">这是旧格式输出，缺少风险分析与待核验事项，不能作为正式审批包采用。</div>'
+        else:
+            adoption = f'''<form method="post" action="/app/requests/{esc(item["id"])}/memo"><input type="hidden" name="run_id" value="{esc(run["id"])}"><textarea name="memo" rows="10">{esc(output["memo"])}</textarea><p class="small muted">可在采用前编辑摘要；若与模型原文不同，会标记为“基于模型编辑”。提交时服务端会重核请求、版本、run 与包摘要。</p><button type="submit" class="dark" style="margin-top:8px">采用模型审批包</button></form>'''
+        special = f'''<div class="card" style="margin-top:16px"><div class="eyebrow">Model package review</div><h2>{esc(package.get("title") or "审批分析包")}</h2>
+<p class="small muted">模型 <b>{esc(run.get("model", ""))}</b> · run <span class="mono">{esc(run["id"])}</span> · 包摘要 <span class="mono">{esc(meta.get("package_digest", ""))}</span></p>
+<h3>风险分析</h3><p class="small"><b>{esc(risk.get("level", ""))}</b> · {esc(risk.get("rationale", ""))}</p>
+<div class="grid grid-2"><div><h3>风险发现</h3><ul class="small">{findings}</ul></div><div><h3>待核验事项</h3><ul class="small">{verify}</ul></div></div>
+<h3>检查清单</h3><ul class="small">{checklist}</ul><h3>可采用摘要</h3><pre>{esc(output["memo"])}</pre><div style="margin-top:12px">{adoption}</div></div>'''
+
     if run["capability"] == "observe":
         steps = output.get("steps", [])
         special = f'''<div class="card" style="margin-top:16px"><h3>工具轨迹</h3><div class="stack small">{"".join(f'<div><b>{esc(step.get("tool", ""))}</b> · <span class="mono">{esc(json.dumps(step.get("result", {}), ensure_ascii=False)[:240])}</span></div>' for step in steps)}</div><div class="notice" style="margin-top:12px">本机重算：下一步 <b>{esc(output.get("next_action", ""))}</b>，缺项 {esc("、".join(output.get("missing", [])) or "无")}。</div></div>'''
@@ -291,7 +349,7 @@ def run_page(run: dict[str, Any], item: dict[str, Any], message: str = "", error
 
 def help_page() -> str:
     body = '''<div class="page-head"><div><div class="eyebrow">Help / boundary</div><h1>怎么使用</h1><p class="muted">Human Gate 是本地单人审批工作台，不是自动发送器。</p></div></div>
-<div class="grid grid-2"><div class="card"><h2>一条完整路径</h2><ol class="small"><li>新建审批，填写动作、规模、模板、风险与依据。</li><li>系统按风险生成会签人数和角色；高风险需要安全与业务负责人各一次。</li><li>审批人填写身份、角色和说明，提交后才写回执。</li><li>用 AI 判断、解释、生成审批摘要，或观察下一步；正式决定仍由人做。</li><li>导出 JSON，保留请求、决定、时间线和回执。</li></ol></div><div class="card"><h2>明确未做</h2><p class="small muted">没有真实邮件发送、真实模型默认调用、读屏测试、完整 WCAG 审计、多租户权限、后台驻留调度或生产级通知。</p><p class="small muted">模型设置只用用户自己的 Key；没有 Key 时保持本地规则，页面不会偷偷联网。</p><p class="small muted">审批人与角色是表单自填，不是企业 SSO；申请人与审批人分离只比较字符串。回执是 SHA-256 内容摘要，可复算比对，不宣称防篡改或真实授权。</p></div></div>'''
+<div class="grid grid-2"><div class="card"><h2>一条完整路径</h2><ol class="small"><li>新建审批，填写动作、规模、模板、风险与依据；配置 BYOK 时会先进入核心审批包预览。</li><li>确认外发后，模型形成风险分析、待核验事项与可采用摘要；程序校验 run 来源、请求与审批版本。</li><li>在运行页显式采用模型审批包；引用任意 run_id、跨请求、失败或过期运行都不能写回。</li><li>系统按风险生成会签人数和角色；高风险需要安全与业务负责人各一次。审批人填写身份、角色和说明，提交后才写回执。</li><li>导出 JSON，保留请求、模型包摘要、手工/模型来源、决定、时间线和回执。</li></ol></div><div class="card"><h2>明确未做</h2><p class="small muted">没有真实邮件发送、真实模型默认调用、读屏测试、完整 WCAG 审计、多租户权限、后台驻留调度或生产级通知。</p><p class="small muted">核心审批分析包只由用户配置的 BYOK 模型生成；本地规则不产出正式包。没有 Key 时核心任务明确不可用，手工摘要会标注为非模型。</p><p class="small muted">审批人与角色是表单自填，不是企业 SSO；申请人与审批人分离只比较字符串。回执是 SHA-256 内容摘要，可复算比对，不宣称防篡改或真实授权。</p></div></div>'''
     return layout("帮助", body, active="help")
 
 

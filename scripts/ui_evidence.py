@@ -1,9 +1,10 @@
 """CI-only browser evidence for Human Gate.
 
 Starts the real handler on an ephemeral port with a temporary SQLite database,
-creates a high-risk approval, completes two-person sign-off, runs all four
-capabilities locally, exports the receipt and captures desktop/mobile pages.
-No model or email request is made.
+configures a synthetic BYOK endpoint, creates a high-risk approval, confirms and
+adopts a model approval package, completes two-person sign-off, runs local
+judge/explain and a bounded observe, exports provenance and captures pages.
+Only 127.0.0.1 synthetic HTTP is used; no real model or email request is made.
 """
 from __future__ import annotations
 
@@ -41,6 +42,54 @@ class SyntheticModel(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
         user = json.loads(body["messages"][1]["content"])
+        task = user.get("task")
+        if task == "generate":
+            request_data = user["request"]
+            memo = (
+                f"审批摘要：本次拟执行「{request_data['action']}」，申请人为 {request_data['requester']}，"
+                f"触达 {request_data['recipients']} 位客户，模板锁定为 {request_data['template']}，"
+                f"风险级别为 {request_data['risk']}。业务上下文显示：{request_data['context']}。"
+                f"依据材料为：{request_data.get('evidence') or '未提供'}。"
+                "审批人应先复核名单来源与抽样方法，确认收件人分层与退订名单一致；"
+                "再核对模板版本、发送窗口、频控阈值与退订入口是否已生效；"
+                "最后确认高风险依据、投诉升级路径和回滚方案已经写入执行单。"
+                "若任何一项无法追溯，应退回补充材料而不是直接放行。"
+                "本摘要只提供采用建议，不代替人工批准，也不构成会签或回执。"
+            )
+            content = json.dumps(
+                {
+                    "title": f"{request_data['action']} 模型审批包",
+                    "risk_assessment": {
+                        "level": request_data["risk"],
+                        "rationale": (
+                            f"请求声明为 {request_data['risk']}，涉及 {request_data['recipients']} 位客户的外部触达，"
+                            "并锁定模板版本，需按程序风险策略保留对应角色会签；模型只解释风险构成，不改变政策。"
+                        ),
+                    },
+                    "findings": [
+                        f"触达规模为 {request_data['recipients']} 位，名单来源与抽样记录需要可复核。",
+                        f"模板 {request_data['template']} 与实际发送文案必须一致，退订入口需要可用。",
+                        "发送窗口、频控和投诉升级路径需要与执行单一致。",
+                    ],
+                    "verification_items": [
+                        "核对收件人分层导出时间、抽样数量和退订名单。",
+                        "核对模板版本、变量替换和退订链接的预览结果。",
+                        "复核发送窗口、频控阈值和异常停止条件。",
+                    ],
+                    "memo": memo,
+                    "checklist": ["名单抽样可追溯", "模板版本一致", "退订入口可用", "发送窗口与频控已声明"],
+                    "suggested_note": "已核对名单、模板、退订与发送窗口，同意按声明范围进入会签复核。",
+                    "note": "模型只形成审批分析包，不能批准、会签或签发回执。",
+                },
+                ensure_ascii=False,
+            )
+            self._json(
+                {
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"prompt_tokens": 42, "completion_tokens": 28},
+                }
+            )
+            return
         step = int(user.get("step", 0))
         if step == 0:
             content = json.dumps({"action": "read_approvals", "reason": "先核对现有会签记录"}, ensure_ascii=False)
@@ -127,6 +176,17 @@ def main() -> None:
     base = f"http://127.0.0.1:{port}"
     manifest: list[dict] = []
     try:
+        server.STORE.save_settings(
+            {
+                "mode": "byok",
+                "base_url": f"http://127.0.0.1:{synthetic.server_port}/v1",
+                "model_name": "synthetic-ui-model",
+                "timeout_seconds": "5",
+                "max_output_tokens": "512",
+                "daily_limit": "20",
+            },
+            api_key="sk-synthetic-ui",
+        )
         status, location, _ = post(
             port,
             "/requests/create",
@@ -140,9 +200,55 @@ def main() -> None:
                 "evidence": "名单抽样 20 条通过；模板由品牌组复核；退订率基线 0.4%。",
             },
         )
+        if status != 303 or "/app/ai/pending/" not in location:
+            raise AssertionError(f"core package preview failed: {status} {location}")
+        core_pending = location.rsplit("/", 1)[-1]
+        runs = {"core_pending": core_pending}
+        status, location, _ = post(port, f"/ai/pending/{core_pending}/confirm", {})
         if status != 303:
-            raise AssertionError(f"create failed: {status}")
-        request_id = location.rsplit("/", 1)[-1]
+            raise AssertionError("core package confirmation failed")
+        runs["generate"] = location.rsplit("/", 1)[-1]
+        status, raw = get(port, f"/api/runs/{runs['generate']}")
+        if status != 200:
+            raise AssertionError("core run API failed")
+        core_run = json.loads(raw)
+        request_id = core_run["request_id"]
+        generated = core_run["output"]
+        status, _, _ = post(
+            port,
+            f"/app/requests/{request_id}/memo",
+            {"run_id": runs["generate"], "memo": generated["memo"]},
+        )
+        if status != 303:
+            raise AssertionError("core package adoption failed")
+
+        for reviewer, role, note in (
+            ("security-li", "security", "已核对名单抽样、退订与频控配置。"),
+            ("owner-wang", "owner", "同意在周二 10:00 窗口执行并监控退订率。"),
+        ):
+            status, _, _ = post(
+                port,
+                f"/app/requests/{request_id}/act",
+                {"action": "approve", "reviewer": reviewer, "role": role, "note": note},
+            )
+            if status != 303:
+                raise AssertionError("approval failed")
+
+        server.STORE.save_settings(
+            {
+                "mode": "local",
+                "base_url": "https://api.openai.com/v1",
+                "model_name": "local-rules",
+                "timeout_seconds": "5",
+                "max_output_tokens": "256",
+                "daily_limit": "20",
+            }
+        )
+        for capability in ("judge", "explain"):
+            status, location, _ = post(port, f"/ai/{request_id}/{capability}", {})
+            if status != 303:
+                raise AssertionError(f"{capability} failed")
+            runs[capability] = location.rsplit("/", 1)[-1]
         status, location, _ = post(
             port,
             "/requests/create",
@@ -158,42 +264,15 @@ def main() -> None:
         )
         if status != 303:
             raise AssertionError(f"second create failed: {status}")
-
-        for reviewer, role, note in (
-            ("security-li", "security", "已核对名单抽样、退订与频控配置。"),
-            ("owner-wang", "owner", "同意在周二 10:00 窗口执行并监控退订率。"),
-        ):
-            status, _, _ = post(
-                port,
-                f"/app/requests/{request_id}/act",
-                {"action": "approve", "reviewer": reviewer, "role": role, "note": note},
-            )
-            if status != 303:
-                raise AssertionError("approval failed")
-
-        runs = {}
-        server.STORE.save_settings(
-            {
-                "mode": "local",
-                "base_url": "https://api.openai.com/v1",
-                "model_name": "local-rules",
-                "timeout_seconds": "5",
-                "max_output_tokens": "256",
-                "daily_limit": "20",
-            }
-        )
-        for capability in ("judge", "explain", "generate"):
-            status, location, _ = post(port, f"/ai/{request_id}/{capability}", {})
-            if status != 303:
-                raise AssertionError(f"{capability} failed")
-            runs[capability] = location.rsplit("/", 1)[-1]
+        second_request = location.rsplit("/", 1)[-1]
+        runs["second_request"] = second_request
         server.STORE.save_settings(
             {
                 "mode": "byok",
                 "base_url": f"http://127.0.0.1:{synthetic.server_port}/v1",
                 "model_name": "synthetic-ui-model",
                 "timeout_seconds": "5",
-                "max_output_tokens": "256",
+                "max_output_tokens": "512",
                 "daily_limit": "20",
             },
             api_key="sk-synthetic-ui",
@@ -217,17 +296,14 @@ def main() -> None:
         runs["observe_first_pending"] = pending_one
         runs["observe_second_pending"] = pending_two
 
-        status, raw = get(port, f"/api/runs/{runs['generate']}")
-        if status != 200:
-            raise AssertionError("run API failed")
-        generated = json.loads(raw)["output"]
-        status, _, _ = post(
-            port,
-            f"/app/requests/{request_id}/memo",
-            {"run_id": runs["generate"], "memo": generated["memo"]},
-        )
-        if status != 303:
-            raise AssertionError("memo save failed")
+        core_package = {
+            "memo_source": "model",
+            "run_id": runs["generate"],
+            "package_digest": generated["_meta"]["package_digest"],
+            "findings": len(generated["findings"]),
+            "verification_items": len(generated["verification_items"]),
+            "memo_chars": len(generated["memo"]),
+        }
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -243,6 +319,19 @@ def main() -> None:
             capture(page, base, "/app", "09-workbench-390.png", out, 390, manifest)
             capture(page, base, "/app/requests/new", "10-new-request-390.png", out, 390, manifest)
             capture(page, base, f"/app/requests/{request_id}", "11-request-detail-768.png", out, 768, manifest)
+            capture(page, base, f"/app/ai/runs/{runs['generate']}", "17-core-run-1280.png", out, 1280, manifest)
+            capture(page, base, f"/app/ai/pending/{core_pending}", "18-core-pending-390.png", out, 390, manifest)
+            capture(page, base, f"/app/requests/{second_request}", "19-second-request-1280.png", out, 1280, manifest)
+            server.STORE.save_settings(
+                {
+                    "mode": "local",
+                    "base_url": "https://api.openai.com/v1",
+                    "model_name": "local-rules",
+                    "timeout_seconds": "5",
+                    "max_output_tokens": "256",
+                    "daily_limit": "20",
+                }
+            )
             page.set_viewport_size({"width": 1280, "height": 900})
             page.goto(base + "/app/requests/new", wait_until="networkidle")
             page.locator('input[name="action"]').focus()
@@ -294,6 +383,15 @@ def main() -> None:
         exported = json.loads(data)
         if "sk-" in data.decode("utf-8", errors="ignore"):
             raise AssertionError("export leaked a key-like string")
+        provenance = exported["provenance"]
+        if provenance["memo_source"] != "model" or not provenance["formal_model_package"]:
+            raise AssertionError("export lost the adopted model package provenance")
+        if provenance["analysis_digest"] != core_package["package_digest"]:
+            raise AssertionError("export package digest does not match the adopted run")
+        if exported["request"]["result"]["memo_source_run"] != runs["generate"]:
+            raise AssertionError("export run id does not match the adopted run")
+        if not exported["provenance"]["analysis_package"]["verification_items"]:
+            raise AssertionError("export omitted structured verification items")
         manifest.append(
             {
                 "file": export.name,
@@ -302,14 +400,18 @@ def main() -> None:
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "request_status": exported["request"]["result"]["status"],
                 "receipt": exported["request"]["result"]["receipt"],
+                "core_package": core_package,
+                "memo_source": provenance["memo_source"],
             }
         )
         report = {
             "product": "Human Gate",
             "version": __version__,
             "request_id": request_id,
+            "second_request_id": second_request,
             "keyboard_request_id": keyboard_request,
             "runs": runs,
+            "core_package": core_package,
             "files": manifest,
             "model_sent": True,
             "synthetic_model_sent": True,

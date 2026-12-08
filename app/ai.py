@@ -10,7 +10,8 @@ from .ports import ModelGatewayPort
 
 SYSTEM = (
     "你是 Human Gate 的高风险客户沟通审批助手。你只分析已授权审批请求、政策与人工决定，"
-    "不发送邮件，不改变审批状态，不创造审批人或回执。必须只返回一个 JSON 对象，不要 Markdown。"
+    "不发送邮件，不改变审批状态，不创造审批人或回执。审批分析包必须包含实质风险分析、"
+    "待核验事项和可采用摘要；必须只返回一个 JSON 对象，不要 Markdown。"
 )
 INSTRUCTIONS = {
     "judge": (
@@ -22,8 +23,13 @@ INSTRUCTIONS = {
         '"findings":["最多 4 条"],"uncertainties":["待核实"]}。'
     ),
     "generate": (
-        '返回 {"title":"审批包标题","memo":"可编辑的审批摘要","checklist":["4 到 6 条"],'
-        '"suggested_note":"建议审批说明","note":"一句话"}。'
+        '返回 {"title":"审批包标题",'
+        '"risk_assessment":{"level":"low|medium|high","rationale":"为什么是该级别，至少 40 字"},'
+        '"findings":["至少 3 条实质风险发现"],"verification_items":["至少 3 条可执行的待核验事项"],'
+        '"memo":"可采用审批摘要，至少 200 字，必须结合本请求的业务语义，不能复制固定模板",'
+        '"checklist":["至少 3 条"],"suggested_note":"建议审批说明","note":"一句话边界说明"}。'
+        "risk_assessment.level 必须与请求声明的风险一致，不得自行降级；不得生成批准、拒绝、"
+        "审批人、会签或回执。"
     ),
     "observe": (
         '返回 {"notes":["对下一步的候选解释"]}。你只能解释已给出的只读工具结果；'
@@ -194,6 +200,8 @@ def run_local(
     capability: str,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if capability == "generate":
+        raise AIError("核心审批分析包必须由配置的模型生成；本地规则不生成正式审批包")
     output = domain.capability(request["result"], capability, payload or {})
     output["_meta"] = {"provider": "local", "model": "", "authoritative": False}
     return store.save_run(request["id"], capability, payload or {}, output, provider="local")
@@ -207,11 +215,18 @@ def preview(
 ) -> dict[str, Any]:
     if capability not in INSTRUCTIONS:
         raise AIError("未知能力")
-    payload = payload or {}
+    payload = dict(payload or {})
     context = store.config_context()
     settings = context["settings"]
     if settings["mode"] != "byok":
+        if capability == "generate":
+            raise AIError("核心审批分析包必须使用 BYOK 模型；本地规则只保留判断/解释/观察辅助")
         return {"kind": "run", "run": run_local(store, request, capability, payload)}
+    if not context["api_key"]:
+        raise AIError("BYOK 模式尚未保存 API Key，不能发起核心审批分析")
+    if capability == "generate":
+        payload["_snapshot_digest"] = request["result"]["request_digest"]
+        payload["_approval_version"] = int(request["result"].get("approval_version", 0))
     messages = messages_for(request["result"], capability, payload)
     request_payload = request_for(settings, messages)
     return {
@@ -277,13 +292,10 @@ def _parse_output(
             "uncertainties": [str(item)[:300] for item in (data.get("uncertainties") or [])][:6],
         }
     if capability == "generate":
-        return {
-            "title": str(data.get("title", ""))[:160],
-            "memo": str(data.get("memo", ""))[:6000],
-            "checklist": [str(item)[:300] for item in (data.get("checklist") or [])][:10],
-            "suggested_note": str(data.get("suggested_note", ""))[:600],
-            "note": str(data.get("note", ""))[:500],
-        }
+        try:
+            return domain.validate_analysis_package(data, request_result)
+        except ValueError as exc:
+            raise AIError(str(exc)) from exc
     if capability == "observe":
         base = domain.capability(request_result, "observe", payload)
         history = tool_history or []
@@ -442,9 +454,16 @@ def confirm(
             "input_tokens": result.input_tokens,
             "output_tokens": result.output_tokens,
             "latency_ms": result.latency_ms,
+            "request_digest": request["result"]["request_digest"],
+            "approval_version": int(claimed.get("approval_version", 0)),
+            "send_digest": claimed.get("send_digest", ""),
             "tools": ["read_request", "read_policy", "read_approvals"]
             + (["read_execution_receipt"] if claimed["payload"].get("output") else []),
         }
+        if claimed["capability"] == "generate":
+            output["_meta"]["package_digest"] = domain.digest(
+                {key: value for key, value in output.items() if key != "_meta"}
+            )
         run = store.finish_pending(
             claimed,
             output,

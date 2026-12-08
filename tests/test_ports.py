@@ -62,6 +62,10 @@ class FakeApprovalStore:
         record["approval_version"] = result["approval_version"]
         return record
 
+    def adopt_analysis_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
+        self.operations.append(("adopt", rid))
+        raise AssertionError("fake adapter does not store model runs")
+
 
 class FakeModelGateway:
     def __init__(self):
@@ -89,7 +93,7 @@ class PortsTest(unittest.TestCase):
             {"reviewer": "security-li", "role": "security", "note": "已核对名单抽样、退订与频控配置。"},
         )
         self.assertEqual(reviewed["result"]["status"], "review")
-        use_case.save_memo(item["id"], {"memo": "摘要草稿", "run_id": "r1"})
+        use_case.save_memo(item["id"], {"memo": "摘要草稿", "manual": "1"})
         self.assertEqual(fake.get(item["id"])["result"]["memo"], "摘要草稿")
         closed = use_case.decide(
             item["id"],

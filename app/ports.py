@@ -21,6 +21,8 @@ class ApprovalStorePort(Protocol):
 
     def save_memo_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]: ...
 
+    def adopt_analysis_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]: ...
+
 
 class ModelGatewayPort(Protocol):
     def complete(

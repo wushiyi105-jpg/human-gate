@@ -14,7 +14,7 @@ from typing import Any
 from . import migrations, security
 
 DEFAULT_SETTINGS = {
-    "mode": "local",
+    "mode": "byok",
     "base_url": "https://api.openai.com/v1",
     "model_name": "gpt-4o-mini",
     "timeout_seconds": 20,
@@ -143,6 +143,7 @@ class Store:
         return updated
 
     def save_memo_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
+        """Explicit manual memo path; never accepts a run id as provenance."""
         from . import domain
 
         conn = self._conn()
@@ -153,7 +154,50 @@ class Store:
                 raise ValueError("审批请求不存在")
             item = _public(row)
             version = int(item["approval_version"])
-            result = domain.save_memo(item, form)
+            result = domain.save_manual_memo(item, form)
+            cursor = conn.execute(
+                "UPDATE records SET result = ?, updated_at = ?, approval_version = approval_version + 1 "
+                "WHERE id = ? AND approval_version = ?",
+                (json.dumps(result, ensure_ascii=False), _now(), rid, version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("审批记录在提交前发生变化，请刷新后重试")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        updated = self.get(rid)
+        if not updated:
+            raise ValueError("审批请求不存在")
+        return updated
+
+    def adopt_analysis_request(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
+        """Adopt one validated model run and write its source in one transaction."""
+        from . import domain
+
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM records WHERE id = ? AND kind = ?", (rid, domain.KIND)).fetchone()
+            if not row:
+                raise ValueError("审批请求不存在")
+            item = _public(row)
+            run_id = str(form.get("run_id", "")).strip()
+            run_row = conn.execute(
+                "SELECT * FROM ai_runs WHERE id = ? AND request_id = ?", (run_id, rid)
+            ).fetchone()
+            if not run_row:
+                raise ValueError("模型运行不存在或不属于当前审批请求")
+            run = dict(run_row)
+            try:
+                run["input"] = json.loads(run["input"])
+                run["output"] = json.loads(run["output"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("模型运行输入或输出损坏") from exc
+            version = int(item["approval_version"])
+            result = domain.adopt_model_memo(item, run, form)
             cursor = conn.execute(
                 "UPDATE records SET result = ?, updated_at = ?, approval_version = approval_version + 1 "
                 "WHERE id = ? AND approval_version = ?",

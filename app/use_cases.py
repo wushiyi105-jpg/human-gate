@@ -25,4 +25,12 @@ class ApprovalUseCase:
         item = self.store.get(rid)
         if not item or item.get("kind") != domain.KIND:
             raise ValueError("审批请求不存在")
-        return self.store.save_memo_request(rid, form)
+        run_id = str(form.get("run_id", "")).strip()
+        manual = str(form.get("manual", "")).strip() == "1"
+        if run_id and manual:
+            raise ValueError("一次只能选择模型采用或手工摘要其中一条路径")
+        if run_id:
+            return self.store.adopt_analysis_request(rid, form)
+        if manual:
+            return self.store.save_memo_request(rid, form)
+        raise ValueError("请选择模型审批包采用，或显式选择手工摘要路径")

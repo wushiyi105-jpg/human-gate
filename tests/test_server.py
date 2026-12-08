@@ -116,6 +116,39 @@ class ServerTest(unittest.TestCase):
             domain.digest(receipt["receipt_payload"]),
         )
 
+    def test_create_routes_to_core_package_preview_when_model_configured(self):
+        server.STORE.save_settings(
+            {
+                "mode": "byok",
+                "base_url": "https://example.test/v1",
+                "model_name": "core-model",
+                "timeout_seconds": "5",
+                "max_output_tokens": "512",
+                "daily_limit": "20",
+            },
+            api_key="sk-synthetic",
+        )
+        status, location, _ = self.post(
+            "/requests/create",
+            {
+                "action": "批量发送续费提醒",
+                "requester": "agent-sales",
+                "recipients": "120",
+                "template": "renewal-reminder-v3",
+                "risk": "high",
+                "context": "面向 30 天内到期客户，周二 10:00 发送，已配置退订链接和频控。",
+                "evidence": "名单抽样 20 条通过；模板由品牌组复核；退订率基线 0.4%。",
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("/app/ai/pending/", location)
+        pending_id = location.rsplit("/", 1)[-1]
+        pending = server.STORE.get_pending(pending_id)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["capability"], "generate")
+        self.assertIn("审批分析包", pending["preview"])
+        self.assertEqual(len(server.STORE.list_runs()), 0)
+
     def test_export_contains_receipt_and_no_key(self):
         request_id = self.create_request()
         status, body = self.get(f"/app/requests/{request_id}/export")
@@ -128,7 +161,30 @@ class ServerTest(unittest.TestCase):
         self.assertIn("receipt_verification", data["boundary"])
         self.assertNotIn("sk-", body)
 
+    def test_legacy_memo_is_exported_as_unlabelled_not_model(self):
+        request_id = self.create_request()
+        item = server.STORE.get(request_id)
+        result = dict(item["result"])
+        result["memo"] = "升级前保存的历史摘要"
+        server.STORE.update_result(request_id, result, expected_version=0)
+        status, body = self.get(f"/app/requests/{request_id}/export")
+        self.assertEqual(status, 200)
+        provenance = json.loads(body)["provenance"]
+        self.assertTrue(provenance["legacy_unlabelled_memo"])
+        self.assertFalse(provenance["formal_model_package"])
+        self.assertEqual(provenance["memo_source"], "")
+
     def test_local_ai_runs_without_network(self):
+        server.STORE.save_settings(
+            {
+                "mode": "local",
+                "base_url": "https://api.openai.com/v1",
+                "model_name": "local-rules",
+                "timeout_seconds": "20",
+                "max_output_tokens": "900",
+                "daily_limit": "20",
+            }
+        )
         request_id = self.create_request()
         status, location, _ = self.post(f"/ai/{request_id}/judge", {})
         self.assertEqual(status, 303)
@@ -157,7 +213,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 303)
         status, body = self.get("/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "0.3.1")
+        self.assertEqual(json.loads(body)["version"], "0.4.0")
 
     def test_missing_page_is_404(self):
         status, body = self.get("/app/requests/000000000000")

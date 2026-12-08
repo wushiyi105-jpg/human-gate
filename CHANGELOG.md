@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — 2026-12-08
+
+- 核心模型主路径：审批分析包由 BYOK 模型生成，结构化包含风险级别与理由、至少 3 条风险发现、至少 3 条待核验事项、至少 200 字可采用摘要、检查清单与建议说明。
+- 新建入口：已保存 BYOK Key 时，新建审批后自动进入分析包外发预览；没有 Key 时核心任务明确不可用，不用 local 规则静默生成正式包。
+- 采用原子性：`adopt_analysis_request` 在 `BEGIN IMMEDIATE` 内核验 run 所属请求、`generate` 能力、`byok` provider、输入快照、请求摘要、审批版本、发送摘要与输出包摘要，再以 `approval_version` 条件更新；失败整笔回滚。
+- 来源可追溯：请求结果保存 `analysis`、`analysis_digest`、`memo_source=model`、模型名与 run；用户编辑摘要标记 `edited=true`，但保留原包与包摘要；导出增加 `provenance` 与 `analysis_ref`。
+- 手工路径：手工摘要使用独立入口与 `memo_source=manual`，不会获得模型来源；旧手工记录不批量改写。
+- 默认模式改为 BYOK；判断、解释、观察仍可在 local 下作为辅助使用。
+- 版本统一为 0.4.0，同步 `app/__init__.py`、`domain.VERSION`、`pyproject.toml`、页面、README 与能力文档。
+- 保留 HG-R1/R3/R2a/R5a、HG-R4a 与 HG-R4b 已核结果，不移动旧 tag。
+
 ## 0.3.2 — 2026-12-07
 
 - HG-R4b 恢复：观察能力的“完成当前步骤 + 写入 run + 创建下一步 pending”改为同一 `BEGIN IMMEDIATE` 事务，杜绝上一步已提交而下一步缺失的窗口。

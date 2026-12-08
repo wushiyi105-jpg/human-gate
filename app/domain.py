@@ -7,13 +7,17 @@ from typing import Any
 
 TITLE = "Human Gate"
 TAGLINE = "把高风险客户沟通送上人工闸门，按风险会签，留下可复核的决定与回执。"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
+ANALYSIS_MIN_MEMO = 200
+ANALYSIS_MIN_FINDINGS = 3
+ANALYSIS_MIN_CHECKS = 3
+ANALYSIS_MIN_VERIFY = 3
 KIND = "approval_request"
 
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "核对资料与风险，判断能否进入会签或执行"},
     {"key": "explain", "label": "解释", "hint": "说明为什么这道闸门需要这些审批人"},
-    {"key": "generate", "label": "生成", "hint": "生成审批摘要、检查清单和建议说明"},
+    {"key": "generate", "label": "审批分析包", "hint": "模型形成风险分析、待核验事项与可采用摘要；程序校验后由用户显式采用"},
     {"key": "observe", "label": "观察", "hint": "读取请求、政策与审批记录，规划下一步"},
 ]
 
@@ -125,6 +129,23 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def analysis_ref(result: dict[str, Any]) -> dict[str, Any] | None:
+    analysis = result.get("analysis")
+    if not isinstance(analysis, dict):
+        return None
+    return {
+        "source": analysis.get("source", ""),
+        "provider": analysis.get("provider", ""),
+        "model": analysis.get("model", ""),
+        "run_id": analysis.get("run_id", ""),
+        "package_digest": analysis.get("package_digest", ""),
+        "run_input_digest": analysis.get("run_input_digest", ""),
+        "run_output_digest": analysis.get("run_output_digest", ""),
+        "adopted_at": analysis.get("adopted_at", ""),
+        "edited": bool(analysis.get("edited", False)),
+    }
+
+
 def snapshot(result: dict[str, Any]) -> dict[str, Any]:
     """Canonical approval content used by preview, persistence and confirmation."""
     return {
@@ -141,6 +162,10 @@ def snapshot(result: dict[str, Any]) -> dict[str, Any]:
         "checks": result.get("checks", []),
         "receipt": result.get("receipt"),
         "memo": result.get("memo", ""),
+        "memo_source": result.get("memo_source", ""),
+        "analysis_ref": result.get("analysis_ref")
+        if "analysis_ref" in result
+        else (analysis_ref(result) if result.get("analysis") else None),
         "request_digest": result.get("request_digest", ""),
     }
 
@@ -172,6 +197,96 @@ def _check(key: str, label: str, passed: bool, detail: str, *, blocking: bool = 
         "label": label,
         "status": "pass" if passed else ("block" if blocking else "warn"),
         "detail": detail,
+    }
+
+
+def _analysis_text(value: Any, label: str, low: int, high: int) -> str:
+    text = str(value or "").strip()
+    if len(text) < low:
+        raise ValueError(f"{label}至少需要 {low} 个字符")
+    if len(text) > high:
+        raise ValueError(f"{label}不能超过 {high} 个字符")
+    return text
+
+
+def _analysis_list(
+    value: Any,
+    label: str,
+    *,
+    minimum: int,
+    maximum: int,
+    item_min: int,
+    item_max: int,
+) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{label}必须是数组")
+    items = [str(item).strip() for item in value if str(item).strip()]
+    if len(items) < minimum:
+        raise ValueError(f"{label}至少需要 {minimum} 条")
+    if len(items) > maximum:
+        raise ValueError(f"{label}不能超过 {maximum} 条")
+    for item in items:
+        if len(item) < item_min or len(item) > item_max:
+            raise ValueError(f"{label}每条必须在 {item_min} 到 {item_max} 个字符之间")
+    return items
+
+
+def validate_analysis_package(payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Re-check the model package against typed fields and the declared policy.
+
+    The model may describe risk, but it cannot change the request's declared
+    level or replace the program's role/countersign policy.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("审批分析包必须是 JSON 对象")
+    title = _analysis_text(payload.get("title"), "审批包标题", 4, 160)
+    risk = payload.get("risk_assessment")
+    if not isinstance(risk, dict):
+        raise ValueError("缺少结构化风险分析")
+    level = str(risk.get("level", "")).strip()
+    if level not in RISK_POLICY:
+        raise ValueError("风险分析级别只能是 low、medium 或 high")
+    if level != result["risk"]:
+        raise ValueError("模型风险分析不得改变请求已声明的风险级别，只能解释和补充核验")
+    rationale = _analysis_text(risk.get("rationale"), "风险分析理由", 40, 1200)
+    findings = _analysis_list(
+        payload.get("findings"),
+        "风险发现",
+        minimum=ANALYSIS_MIN_FINDINGS,
+        maximum=8,
+        item_min=12,
+        item_max=400,
+    )
+    verification = _analysis_list(
+        payload.get("verification_items"),
+        "待核验事项",
+        minimum=ANALYSIS_MIN_VERIFY,
+        maximum=12,
+        item_min=8,
+        item_max=400,
+    )
+    memo = _analysis_text(payload.get("memo"), "审批摘要", ANALYSIS_MIN_MEMO, 6000)
+    checklist = _analysis_list(
+        payload.get("checklist"),
+        "检查清单",
+        minimum=ANALYSIS_MIN_CHECKS,
+        maximum=10,
+        item_min=6,
+        item_max=400,
+    )
+    suggested_note = _analysis_text(payload.get("suggested_note"), "建议审批说明", 8, 600)
+    note = str(payload.get("note", "")).strip()
+    if len(note) > 500:
+        raise ValueError("审批包附注不能超过 500 个字符")
+    return {
+        "title": title,
+        "risk_assessment": {"level": level, "rationale": rationale},
+        "findings": findings,
+        "verification_items": verification,
+        "memo": memo,
+        "checklist": checklist,
+        "suggested_note": suggested_note,
+        "note": note,
     }
 
 
@@ -225,8 +340,26 @@ def _checks(result: dict[str, Any]) -> list[dict[str, Any]]:
             "审批人不得是申请人本人",
             blocking=True,
         ),
+        _check(
+            "analysis",
+            "核心审批分析包来源",
+            result.get("memo_source") == "model",
+            _analysis_detail(result),
+        ),
     ]
     return checks
+
+
+def _analysis_detail(result: dict[str, Any]) -> str:
+    source = result.get("memo_source", "")
+    if source == "model":
+        ref = analysis_ref(result) or {}
+        return f"模型审批包 {ref.get('model', '')} / run {ref.get('run_id', '')} / 摘要 {ref.get('package_digest', '')[:12]}"
+    if source == "manual":
+        return "手工摘要（非模型），导出会如实标注来源"
+    if result.get("memo"):
+        return "历史摘要来源未标注，保持原样；导出不会宣称为模型产物"
+    return "尚未采用模型审批分析包；手工路径需明确标注"
 
 
 def _summary(result: dict[str, Any]) -> str:
@@ -256,6 +389,7 @@ def receipt_payload(result: dict[str, Any], issued_at: str) -> dict[str, Any]:
             for item in result["approvals"]
         ],
         "issued_at": issued_at,
+        "analysis": analysis_ref(result),
         "boundary": {
             "identity_authenticated": False,
             "separation_basis": "self_reported_string_only",
@@ -306,6 +440,10 @@ def create(payload: dict[str, Any], existing: list[dict[str, Any]] | None = None
         "receipt": None,
         "receipt_payload": None,
         "memo": "",
+        "memo_source": "",
+        "memo_source_label": "尚未采用",
+        "analysis": None,
+        "analysis_digest": "",
         "timeline": [{"kind": "created", "at": now, "actor": requester, "text": "提交人工审批"}],
         "summary": "",
         "request_digest": digest(core),
@@ -397,19 +535,143 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
     return result
 
 
-def save_memo(record: dict[str, Any], form: dict[str, Any]) -> dict[str, Any]:
+def save_manual_memo(record: dict[str, Any], form: dict[str, Any]) -> dict[str, Any]:
+    """Explicit manual summary path. It is never labelled as a model product."""
     result = dict(record["result"])
     if result["status"] in ("approved", "rejected"):
         raise ValueError("审批已关闭，不能再修改摘要")
-    memo = _text(form.get("memo"), "审批摘要", 6000)
+    if result.get("memo_source") == "model":
+        raise ValueError("已采用模型审批分析包，不能用手工摘要覆盖正式模型产物")
+    if str(form.get("run_id", "")).strip():
+        raise ValueError("手工摘要不接受模型 run；请先执行采用模型审批包")
+    memo = _text(form.get("memo"), "手工审批摘要", 6000)
+    now = _now()
     result["memo"] = memo
-    result["memo_updated_at"] = _now()
-    result["memo_source_run"] = str(form.get("run_id", "")).strip()[:32]
-    result["updated_at"] = _now()
+    result["memo_source"] = "manual"
+    result["memo_source_label"] = "手工摘要（非模型）"
+    result["memo_source_run"] = ""
+    result["analysis"] = None
+    result["analysis_digest"] = ""
+    result["memo_updated_at"] = now
+    result["updated_at"] = now
     result["approval_version"] = int(result.get("approval_version", 0)) + 1
     result["timeline"] = result["timeline"] + [
-        {"kind": "memo", "at": result["updated_at"], "actor": "审批人", "text": "保存审批摘要草稿"}
+        {"kind": "memo", "at": now, "actor": "审批人", "text": "保存手工审批摘要（明确非模型来源）"}
     ]
+    result["checks"] = _checks(result)
+    result["summary"] = _summary(result)
+    return result
+
+
+def save_memo(record: dict[str, Any], form: dict[str, Any]) -> dict[str, Any]:
+    """Compatibility alias for the explicit manual summary path."""
+    return save_manual_memo(record, form)
+
+
+def adopt_model_memo(
+    record: dict[str, Any],
+    run: dict[str, Any],
+    form: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a successful BYOK run and atomically adopt its package as source.
+
+    A run id alone is never enough: the request, capability, provider, request
+    digest, approval version, send digest, run input snapshot and output package
+    digest all have to agree before any text is written back.
+    """
+    result = dict(record["result"])
+    if result["status"] in ("approved", "rejected"):
+        raise ValueError("审批已关闭，不能采用新的分析包")
+    if result.get("memo_source") == "model" and result.get("analysis"):
+        raise ValueError("已采用模型审批分析包，不覆盖已有正式模型产物")
+    if not run or run.get("request_id") != record.get("id"):
+        raise ValueError("模型运行不属于当前审批请求")
+    if run.get("capability") != "generate":
+        raise ValueError("只有审批分析包能力可以写回正式摘要")
+    if run.get("provider") != "byok":
+        raise ValueError("只有 BYOK 模型运行可以写回正式摘要")
+    if str(form.get("run_id", "")).strip() and str(form["run_id"]).strip() != run.get("id"):
+        raise ValueError("运行 ID 与待采用的模型运行不一致")
+    output = run.get("output")
+    if not isinstance(output, dict):
+        raise ValueError("模型运行输出损坏")
+    meta = output.get("_meta")
+    if not isinstance(meta, dict) or meta.get("provider") != "byok":
+        raise ValueError("模型运行缺少 BYOK 来源元数据")
+    raw_package = {key: value for key, value in output.items() if key != "_meta"}
+    package = validate_analysis_package(raw_package, result)
+    package_digest = digest(raw_package)
+    if meta.get("package_digest") != package_digest:
+        raise ValueError("模型审批包摘要与运行输出不一致")
+    if meta.get("request_digest") != result["request_digest"]:
+        raise ValueError("审批请求内容已变化，模型审批包失效")
+    if int(meta.get("approval_version", -1)) != int(result.get("approval_version", 0)):
+        raise ValueError("审批版本已变化，模型审批包失效")
+    input_record = run.get("input")
+    if not isinstance(input_record, dict):
+        raise ValueError("模型运行输入损坏")
+    if input_record.get("_snapshot_digest") != result["request_digest"]:
+        raise ValueError("模型运行输入与当前审批请求不一致")
+    if int(input_record.get("_approval_version", -1)) != int(result.get("approval_version", 0)):
+        raise ValueError("模型运行输入版本与当前审批版本不一致")
+    send_digest = str(meta.get("send_digest", ""))
+    if len(send_digest) != 64 or any(char not in "0123456789abcdef" for char in send_digest):
+        raise ValueError("模型运行缺少有效的外发内容摘要")
+    memo_text = str(form.get("memo", "") or package["memo"]).strip()
+    if len(memo_text) < ANALYSIS_MIN_MEMO:
+        raise ValueError(f"采用的审批摘要至少需要 {ANALYSIS_MIN_MEMO} 个字符")
+    if len(memo_text) > 6000:
+        raise ValueError("采用的审批摘要不能超过 6000 个字符")
+    edited = memo_text != package["memo"]
+    now = _now()
+    result["memo"] = memo_text
+    result["memo_source"] = "model"
+    result["memo_source_label"] = "模型审批分析包"
+    result["memo_source_run"] = run["id"]
+    result["memo_source_model"] = meta.get("model", "")
+    result["analysis"] = {
+        "source": "model",
+        "provider": "byok",
+        "model": meta.get("model", ""),
+        "run_id": run["id"],
+        "capability": "generate",
+        "request_digest": result["request_digest"],
+        "approval_version": int(result.get("approval_version", 0)),
+        "package_digest": package_digest,
+        "run_input_digest": digest(input_record),
+        "run_output_digest": digest(output),
+        "send_digest": send_digest,
+        "accounted_tokens": {
+            "input": int(meta.get("input_tokens", 0)),
+            "output": int(meta.get("output_tokens", 0)),
+        },
+        "adopted_at": now,
+        "edited": edited,
+        "package": package,
+        "boundary": {
+            "model_can_approve": False,
+            "model_can_create_reviewer": False,
+            "identity_authenticated": False,
+            "tamper_proof": False,
+        },
+    }
+    result["analysis_digest"] = package_digest
+    result["analysis_ref"] = analysis_ref(result)
+    result["memo_updated_at"] = now
+    result["updated_at"] = now
+    result["approval_version"] = int(result.get("approval_version", 0)) + 1
+    result["timeline"] = result["timeline"] + [
+        {
+            "kind": "analysis",
+            "at": now,
+            "actor": "模型审批包采用",
+            "text": (
+                f"采用模型审批分析包 run {run['id']} / {meta.get('model', '')}"
+                + ("（摘要经用户编辑）" if edited else "")
+            ),
+        }
+    ]
+    result["checks"] = _checks(result)
     result["summary"] = _summary(result)
     return result
 

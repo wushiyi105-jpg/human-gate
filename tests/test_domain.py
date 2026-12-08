@@ -117,14 +117,22 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(closed["status"], "rejected")
         self.assertEqual(len(closed["receipt"]), 64)
 
-    def test_memo_saved_and_exportable(self):
+    def test_manual_memo_is_labelled_and_never_claims_a_run(self):
         created = domain.create(payload())
         saved = domain.save_memo(
             {"id": "a" * 12, "result": created},
-            {"memo": "审批摘要：核对名单与模板。", "run_id": "b" * 12},
+            {"memo": "审批摘要：核对名单与模板。", "manual": "1"},
         )
         self.assertIn("核对名单", saved["memo"])
-        self.assertEqual(saved["memo_source_run"], "b" * 12)
+        self.assertEqual(saved["memo_source"], "manual")
+        self.assertEqual(saved["memo_source_label"], "手工摘要（非模型）")
+        self.assertEqual(saved["memo_source_run"], "")
+        self.assertIsNone(saved["analysis"])
+        with self.assertRaises(ValueError):
+            domain.save_manual_memo(
+                {"id": "a" * 12, "result": created},
+                {"memo": "手工摘要不能套模型 run。", "run_id": "b" * 12},
+            )
 
     def test_observe_changes_next_action_with_state(self):
         pending = domain.create(payload())
@@ -145,6 +153,37 @@ class DomainTest(unittest.TestCase):
         )
         ready = domain.capability(closed, "observe")
         self.assertEqual(ready["next_action"], "ready_to_execute")
+
+    def test_analysis_package_requires_substance_and_matching_risk(self):
+        created = domain.create(payload())
+        base = {
+            "title": "批量发送续费提醒 模型审批包",
+            "risk_assessment": {
+                "level": "high",
+                "rationale": "请求声明为高风险，涉及 120 位客户外部触达并锁定模板，需按程序保留双人会签。",
+            },
+            "findings": [
+                "触达规模为 120 位，名单来源与抽样方法需要复核。",
+                "模板版本必须与实际发送文案完全一致。",
+                "发送窗口、频控与投诉升级路径需要一致。",
+            ],
+            "verification_items": ["核对名单导出与退订名单。", "核对模板变量替换结果。", "复核发送窗口与频控。"],
+            "memo": "本次审批摘要用于验证结构化审批包，必须覆盖名单、模板、退订、窗口与异常停止条件。" * 6,
+            "checklist": ["名单抽样可追溯", "模板版本一致", "退订入口可用", "发送窗口已声明"],
+            "suggested_note": "已核对名单、模板、退订与窗口。",
+            "note": "模型不能批准。",
+        }
+        normalized = domain.validate_analysis_package(base, created)
+        self.assertTrue(normalized["verification_items"])
+        downgraded = {**base, "risk_assessment": {**base["risk_assessment"], "level": "low"}}
+        with self.assertRaises(ValueError):
+            domain.validate_analysis_package(downgraded, created)
+        short = {**base, "memo": "太短"}
+        with self.assertRaises(ValueError):
+            domain.validate_analysis_package(short, created)
+        missing = {**base, "verification_items": []}
+        with self.assertRaises(ValueError):
+            domain.validate_analysis_package(missing, created)
 
     def test_demo_closes_high_risk(self):
         demo = domain.demo()
