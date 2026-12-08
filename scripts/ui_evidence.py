@@ -26,8 +26,71 @@ from app import __version__, server
 from app.store import Store
 
 
+def approval_package(request_data: dict, variant: str) -> dict:
+    """Build one of two materially different packages for the same request."""
+    if variant == "A":
+        findings = [
+            "名单来源与抽样过程未在材料中给出导出时间和筛选条件，需补充可复核记录。",
+            "120 位客户的退订名单交集尚未核对，存在向已退订客户再次发送的风险。",
+            "模板 renewal-reminder-v3 的变量替换与退订链接需要逐项预览确认。",
+        ]
+        verification = [
+            "导出 30 天内到期客户名单，记录导出时间、筛选条件和抽样 20 条明细。",
+            "将收件人与退订名单求交集，确认交集数量为零并保存比对结果。",
+            "预览 renewal-reminder-v3 的全部变量和退订链接，保存模板版本截图。",
+        ]
+        memo = (
+            "审批摘要（模型输出 A）：本次拟执行批量续费提醒，触达 120 位客户，模板锁定为 renewal-reminder-v3，"
+            "风险级别为 high。本包把名单来源与退订交集列为首要核验项：审批人应要求申请人提供名单导出时间、"
+            "筛选条件、抽样 20 条明细和退订名单的交集结果，确认交集为零且抽样样本可回溯到原始客户记录。"
+            "随后核对模板变量替换、退订链接和发送窗口，确保预览文案与实际发送一致；最后确认投诉升级路径和"
+            "停止条件已写入执行单。任何一项无法追溯时应退回补充材料，而不是直接放行。"
+            "本摘要只提供采用建议，不代替人工批准、会签或回执。"
+        )
+        checklist = ["名单来源可追溯", "退订交集为零", "模板变量已预览", "投诉升级路径已确认"]
+        suggested = "已核对名单来源、退订交集、模板预览和投诉升级路径，同意按声明范围进入会签复核。"
+    else:
+        findings = [
+            "发送窗口与频控阈值只在上下文中声明，缺少执行单中的具体数值和停止条件。",
+            "投诉升级路径未指定责任人和响应时限，出现批量投诉时缺少处置依据。",
+            "高风险会签要求 security 与 owner 双角色，当前审批记录尚未体现两名不同审批人。",
+        ]
+        verification = [
+            "在执行单中补充周二 10:00 窗口、每小时发送上限和连续失败停止阈值。",
+            "指定投诉升级责任人和 30 分钟响应时限，并附客服排班表。",
+            "核对 security 与 owner 会签人均为不同自然人，保存审批记录导出。",
+        ]
+        memo = (
+            "审批摘要（模型输出 B）：本次拟执行批量续费提醒，触达 120 位客户，模板锁定为 renewal-reminder-v3，"
+            "风险级别为 high。本包把频控阈值与投诉升级列为首要核验项：审批人应要求申请人在执行单中写明"
+            "周二 10:00 的发送窗口、每小时发送上限、连续失败停止阈值和人工暂停方式，避免批量外发失控。"
+            "同时指定投诉升级责任人和 30 分钟响应时限，附客服排班表与异常工单入口；最后核对 security 与 owner "
+            "会签人确为两名不同自然人。上述数值或责任人缺失时应退回补充材料，不能以口头说明替代执行单。"
+            "本摘要只提供采用建议，不代替人工批准、会签或回执。"
+        )
+        checklist = ["频控数值已写入", "停止条件已明确", "投诉责任人已指定", "双角色会签人已核对"]
+        suggested = "已核对频控数值、停止条件、投诉责任人和双角色会签人，同意按声明范围进入会签复核。"
+    return {
+        "title": f"{request_data['action']} 模型审批包 {variant}",
+        "risk_assessment": {
+            "level": request_data["risk"],
+            "rationale": (
+                f"请求声明为 {request_data['risk']}，涉及 {request_data['recipients']} 位客户的外部触达，"
+                "并锁定模板版本，需按程序风险策略保留对应角色会签；模型只解释风险构成，不改变政策。"
+            ),
+        },
+        "findings": findings,
+        "verification_items": verification,
+        "memo": memo,
+        "checklist": checklist,
+        "suggested_note": suggested,
+        "note": "模型只形成审批分析包，不能批准、会签或签发回执。",
+    }
+
+
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
+    generate_calls = 0
 
     def _json(self, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -44,45 +107,9 @@ class SyntheticModel(BaseHTTPRequestHandler):
         user = json.loads(body["messages"][1]["content"])
         task = user.get("task")
         if task == "generate":
-            request_data = user["request"]
-            memo = (
-                f"审批摘要：本次拟执行「{request_data['action']}」，申请人为 {request_data['requester']}，"
-                f"触达 {request_data['recipients']} 位客户，模板锁定为 {request_data['template']}，"
-                f"风险级别为 {request_data['risk']}。业务上下文显示：{request_data['context']}。"
-                f"依据材料为：{request_data.get('evidence') or '未提供'}。"
-                "审批人应先复核名单来源与抽样方法，确认收件人分层与退订名单一致；"
-                "再核对模板版本、发送窗口、频控阈值与退订入口是否已生效；"
-                "最后确认高风险依据、投诉升级路径和回滚方案已经写入执行单。"
-                "若任何一项无法追溯，应退回补充材料而不是直接放行。"
-                "本摘要只提供采用建议，不代替人工批准，也不构成会签或回执。"
-            )
-            content = json.dumps(
-                {
-                    "title": f"{request_data['action']} 模型审批包",
-                    "risk_assessment": {
-                        "level": request_data["risk"],
-                        "rationale": (
-                            f"请求声明为 {request_data['risk']}，涉及 {request_data['recipients']} 位客户的外部触达，"
-                            "并锁定模板版本，需按程序风险策略保留对应角色会签；模型只解释风险构成，不改变政策。"
-                        ),
-                    },
-                    "findings": [
-                        f"触达规模为 {request_data['recipients']} 位，名单来源与抽样记录需要可复核。",
-                        f"模板 {request_data['template']} 与实际发送文案必须一致，退订入口需要可用。",
-                        "发送窗口、频控和投诉升级路径需要与执行单一致。",
-                    ],
-                    "verification_items": [
-                        "核对收件人分层导出时间、抽样数量和退订名单。",
-                        "核对模板版本、变量替换和退订链接的预览结果。",
-                        "复核发送窗口、频控阈值和异常停止条件。",
-                    ],
-                    "memo": memo,
-                    "checklist": ["名单抽样可追溯", "模板版本一致", "退订入口可用", "发送窗口与频控已声明"],
-                    "suggested_note": "已核对名单、模板、退订与发送窗口，同意按声明范围进入会签复核。",
-                    "note": "模型只形成审批分析包，不能批准、会签或签发回执。",
-                },
-                ensure_ascii=False,
-            )
+            type(self).generate_calls += 1
+            variant = "A" if type(self).generate_calls % 2 else "B"
+            content = json.dumps(approval_package(user["request"], variant), ensure_ascii=False)
             self._json(
                 {
                     "choices": [{"message": {"content": content}}],
@@ -187,52 +214,96 @@ def main() -> None:
             },
             api_key="sk-synthetic-ui",
         )
-        status, location, _ = post(
-            port,
-            "/requests/create",
-            {
-                "action": "批量发送续费提醒",
-                "requester": "agent-sales",
-                "recipients": "120",
-                "template": "renewal-reminder-v3",
-                "risk": "high",
-                "context": "面向 30 天内到期客户，周二 10:00 发送，已配置退订链接和频控。",
-                "evidence": "名单抽样 20 条通过；模板由品牌组复核；退订率基线 0.4%。",
-            },
-        )
-        if status != 303 or "/app/ai/pending/" not in location:
-            raise AssertionError(f"core package preview failed: {status} {location}")
-        core_pending = location.rsplit("/", 1)[-1]
-        runs = {"core_pending": core_pending}
-        status, location, _ = post(port, f"/ai/pending/{core_pending}/confirm", {})
-        if status != 303:
-            raise AssertionError("core package confirmation failed")
-        runs["generate"] = location.rsplit("/", 1)[-1]
-        status, raw = get(port, f"/api/runs/{runs['generate']}")
-        if status != 200:
-            raise AssertionError("core run API failed")
-        core_run = json.loads(raw)
-        request_id = core_run["request_id"]
-        generated = core_run["output"]
-        status, _, _ = post(
-            port,
-            f"/app/requests/{request_id}/memo",
-            {"run_id": runs["generate"], "memo": generated["memo"]},
-        )
-        if status != 303:
-            raise AssertionError("core package adoption failed")
+        same_form = {
+            "action": "批量发送续费提醒",
+            "requester": "agent-sales",
+            "recipients": "120",
+            "template": "renewal-reminder-v3",
+            "risk": "high",
+            "context": "面向 30 天内到期客户，周二 10:00 发送，已配置退订链接和频控。",
+            "evidence": "名单抽样 20 条通过；模板由品牌组复核；退订率基线 0.4%。",
+        }
 
-        for reviewer, role, note in (
-            ("security-li", "security", "已核对名单抽样、退订与频控配置。"),
-            ("owner-wang", "owner", "同意在周二 10:00 窗口执行并监控退订率。"),
-        ):
+        def create_adopt_and_approve() -> dict:
+            status, location, _ = post(port, "/requests/create", same_form)
+            if status != 303 or "/app/ai/pending/" not in location:
+                raise AssertionError(f"core package preview failed: {status} {location}")
+            pending_id = location.rsplit("/", 1)[-1].split("?", 1)[0]
+            status, location, _ = post(port, f"/ai/pending/{pending_id}/confirm", {})
+            if status != 303:
+                raise AssertionError("core package confirmation failed")
+            run_id = location.rsplit("/", 1)[-1].split("?", 1)[0]
+            status, raw = get(port, f"/api/runs/{run_id}")
+            if status != 200:
+                raise AssertionError("core run API failed")
+            core_run = json.loads(raw)
+            request_id = core_run["request_id"]
+            package = core_run["output"]
             status, _, _ = post(
                 port,
-                f"/app/requests/{request_id}/act",
-                {"action": "approve", "reviewer": reviewer, "role": role, "note": note},
+                f"/app/requests/{request_id}/memo",
+                {"run_id": run_id, "memo": package["memo"]},
             )
             if status != 303:
-                raise AssertionError("approval failed")
+                raise AssertionError("core package adoption failed")
+            for reviewer, role, note in (
+                ("security-li", "security", "已核对名单来源、退订与频控配置。"),
+                ("owner-wang", "owner", "同意按声明窗口执行并监控投诉与退订。"),
+            ):
+                status, _, _ = post(
+                    port,
+                    f"/app/requests/{request_id}/act",
+                    {"action": "approve", "reviewer": reviewer, "role": role, "note": note},
+                )
+                if status != 303:
+                    raise AssertionError("approval failed")
+            status, body = get(port, f"/app/requests/{request_id}/export")
+            if status != 200:
+                raise AssertionError("export failed")
+            exported = json.loads(body)
+            result = exported["request"]["result"]
+            provenance = exported["provenance"]
+            if result["status"] != "approved":
+                raise AssertionError("approved request was not exported as approved")
+            if provenance["memo_source"] != "model" or not provenance["formal_model_package"]:
+                raise AssertionError("export lost the adopted model package provenance")
+            if provenance["analysis_digest"] != package["_meta"]["package_digest"]:
+                raise AssertionError("export package digest does not match the adopted run")
+            if result["memo_source_run"] != run_id:
+                raise AssertionError("export run id does not match the adopted run")
+            if not provenance["analysis_package"]["verification_items"]:
+                raise AssertionError("export omitted structured verification items")
+            return {
+                "request_id": request_id,
+                "pending_id": pending_id,
+                "run_id": run_id,
+                "package": package,
+                "export": exported,
+                "export_bytes": body,
+            }
+
+        first_core = create_adopt_and_approve()
+        second_core = create_adopt_and_approve()
+        if first_core["package"]["_meta"]["package_digest"] == second_core["package"]["_meta"]["package_digest"]:
+            raise AssertionError("two model outputs produced the same package digest")
+        if first_core["package"]["findings"] == second_core["package"]["findings"]:
+            raise AssertionError("two model outputs produced identical findings")
+        if first_core["export"]["request"]["result"]["request_digest"] != second_core["export"]["request"]["result"]["request_digest"]:
+            raise AssertionError("two requests did not share the same business request digest")
+        if first_core["export"]["request"]["result"]["memo_source_run"] != first_core["run_id"]:
+            raise AssertionError("first adopted record points at the wrong run")
+        if second_core["export"]["request"]["result"]["memo_source_run"] != second_core["run_id"]:
+            raise AssertionError("second adopted record points at the wrong run")
+        request_id = first_core["request_id"]
+        second_request = second_core["request_id"]
+        generated = first_core["package"]
+        runs = {
+            "core_pending": first_core["pending_id"],
+            "generate": first_core["run_id"],
+            "second_pending": second_core["pending_id"],
+            "second_generate": second_core["run_id"],
+            "second_request": second_request,
+        }
 
         server.STORE.save_settings(
             {
@@ -249,23 +320,6 @@ def main() -> None:
             if status != 303:
                 raise AssertionError(f"{capability} failed")
             runs[capability] = location.rsplit("/", 1)[-1]
-        status, location, _ = post(
-            port,
-            "/requests/create",
-            {
-                "action": "向沉默客户发送问卷",
-                "requester": "agent-growth",
-                "recipients": "48",
-                "template": "silent-customer-survey-v1",
-                "risk": "medium",
-                "context": "面向 90 天未下单客户，周五 14:00 发送，包含退订链接和抽奖说明。",
-                "evidence": "名单由 CRM 分层导出，抽样 12 条。",
-            },
-        )
-        if status != 303:
-            raise AssertionError(f"second create failed: {status}")
-        second_request = location.rsplit("/", 1)[-1].split("?", 1)[0]
-        runs["second_request"] = second_request
         server.STORE.save_settings(
             {
                 "mode": "byok",
@@ -301,8 +355,18 @@ def main() -> None:
             "run_id": runs["generate"],
             "package_digest": generated["_meta"]["package_digest"],
             "findings": len(generated["findings"]),
+            "first_finding": generated["findings"][0],
             "verification_items": len(generated["verification_items"]),
             "memo_chars": len(generated["memo"]),
+        }
+        second_core_package = {
+            "memo_source": "model",
+            "run_id": second_core["run_id"],
+            "package_digest": second_core["package"]["_meta"]["package_digest"],
+            "findings": len(second_core["package"]["findings"]),
+            "first_finding": second_core["package"]["findings"][0],
+            "verification_items": len(second_core["package"]["verification_items"]),
+            "memo_chars": len(second_core["package"]["memo"]),
         }
 
         with sync_playwright() as playwright:
@@ -320,8 +384,19 @@ def main() -> None:
             capture(page, base, "/app/requests/new", "10-new-request-390.png", out, 390, manifest)
             capture(page, base, f"/app/requests/{request_id}", "11-request-detail-768.png", out, 768, manifest)
             capture(page, base, f"/app/ai/runs/{runs['generate']}", "17-core-run-1280.png", out, 1280, manifest)
-            capture(page, base, f"/app/ai/pending/{core_pending}", "18-core-pending-390.png", out, 390, manifest)
+            capture(page, base, f"/app/ai/pending/{runs['core_pending']}", "18-core-pending-390.png", out, 390, manifest)
             capture(page, base, f"/app/requests/{second_request}", "19-second-request-1280.png", out, 1280, manifest)
+            capture(page, base, f"/app/ai/runs/{second_core['run_id']}", "20-second-core-run-1280.png", out, 1280, manifest)
+            capture(
+                page,
+                base,
+                f"/app/requests/{second_request}/export",
+                "21-second-export-390.png",
+                out,
+                390,
+                manifest,
+                check_overflow=False,
+            )
             server.STORE.save_settings(
                 {
                     "mode": "local",
@@ -375,35 +450,92 @@ def main() -> None:
             capture(page, base, f"/app/requests/{request_id}/export", "16-export-390.png", out, 390, manifest, check_overflow=False)
             browser.close()
 
-        status, data = get(port, f"/app/requests/{request_id}/export")
+        status, data_first = get(port, f"/app/requests/{request_id}/export")
         if status != 200:
-            raise AssertionError("export failed")
-        export = out / "human-gate-export.json"
-        export.write_bytes(data)
-        exported = json.loads(data)
-        if "sk-" in data.decode("utf-8", errors="ignore"):
-            raise AssertionError("export leaked a key-like string")
-        provenance = exported["provenance"]
-        if provenance["memo_source"] != "model" or not provenance["formal_model_package"]:
-            raise AssertionError("export lost the adopted model package provenance")
-        if provenance["analysis_digest"] != core_package["package_digest"]:
-            raise AssertionError("export package digest does not match the adopted run")
-        if exported["request"]["result"]["memo_source_run"] != runs["generate"]:
-            raise AssertionError("export run id does not match the adopted run")
-        if not exported["provenance"]["analysis_package"]["verification_items"]:
-            raise AssertionError("export omitted structured verification items")
-        manifest.append(
-            {
-                "file": export.name,
-                "path": f"/app/requests/{request_id}/export",
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "request_status": exported["request"]["result"]["status"],
-                "receipt": exported["request"]["result"]["receipt"],
-                "core_package": core_package,
-                "memo_source": provenance["memo_source"],
-            }
-        )
+            raise AssertionError("first export failed")
+        status, data_second = get(port, f"/app/requests/{second_request}/export")
+        if status != 200:
+            raise AssertionError("second export failed")
+        first_export_path = out / "human-gate-export.json"
+        second_export_path = out / "human-gate-export-second.json"
+        first_export_path.write_bytes(data_first)
+        second_export_path.write_bytes(data_second)
+
+        def validate_export(data: bytes, run_id: str, package: dict, label: str) -> dict:
+            if "sk-" in data.decode("utf-8", errors="ignore"):
+                raise AssertionError(f"{label} export leaked a key-like string")
+            exported = json.loads(data)
+            result = exported["request"]["result"]
+            provenance = exported["provenance"]
+            if result["status"] != "approved":
+                raise AssertionError(f"{label} request was not approved")
+            if provenance["memo_source"] != "model" or not provenance["formal_model_package"]:
+                raise AssertionError(f"{label} lost adopted model provenance")
+            if provenance["analysis_digest"] != package["_meta"]["package_digest"]:
+                raise AssertionError(f"{label} export digest does not match its adopter run")
+            if provenance["run_id"] != run_id or result["memo_source_run"] != run_id:
+                raise AssertionError(f"{label} export points at the wrong run")
+            if result["analysis"]["request_digest"] != result["request_digest"]:
+                raise AssertionError(f"{label} analysis is bound to a different request")
+            if result["analysis"]["approval_version"] != 0 or result["approval_version"] != 3:
+                raise AssertionError(f"{label} adoption version chain is inconsistent")
+            if result["receipt_payload"]["analysis"]["package_digest"] != package["_meta"]["package_digest"]:
+                raise AssertionError(f"{label} receipt does not bind the adopted package")
+            if not provenance["analysis_package"]["verification_items"]:
+                raise AssertionError(f"{label} export omitted structured verification items")
+            return exported
+
+        first_exported = validate_export(data_first, first_core["run_id"], first_core["package"], "first")
+        second_exported = validate_export(data_second, second_core["run_id"], second_core["package"], "second")
+        first_result = first_exported["request"]["result"]
+        second_result = second_exported["request"]["result"]
+        first_package = first_exported["provenance"]["analysis_package"]
+        second_package = second_exported["provenance"]["analysis_package"]
+        if first_result["request_digest"] != second_result["request_digest"]:
+            raise AssertionError("two requests no longer share the same business request digest")
+        if first_result["memo_source_run"] == second_result["memo_source_run"]:
+            raise AssertionError("two requests point at the same model run")
+        if first_exported["provenance"]["analysis_digest"] == second_exported["provenance"]["analysis_digest"]:
+            raise AssertionError("two adopted records have the same package digest")
+        if first_package["findings"] == second_package["findings"]:
+            raise AssertionError("two adopted records have identical findings")
+        if first_package["verification_items"] == second_package["verification_items"]:
+            raise AssertionError("two adopted records have identical verification items")
+
+        for file_path, data, exported, label, package in (
+            (first_export_path, data_first, first_exported, "A", first_core["package"]),
+            (second_export_path, data_second, second_exported, "B", second_core["package"]),
+        ):
+            manifest.append(
+                {
+                    "file": file_path.name,
+                    "path": f"/app/requests/{exported['request']['id']}/export",
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "request_status": exported["request"]["result"]["status"],
+                    "receipt": exported["request"]["result"]["receipt"],
+                    "package_digest": package["_meta"]["package_digest"],
+                    "first_finding": package["findings"][0],
+                    "memo_source": exported["provenance"]["memo_source"],
+                    "variant": label,
+                }
+            )
+        dual_model_packages = {
+            "same_business_request_digest": first_result["request_digest"],
+            "request_ids": [request_id, second_request],
+            "run_ids": [first_core["run_id"], second_core["run_id"]],
+            "package_digests": [
+                first_core["package"]["_meta"]["package_digest"],
+                second_core["package"]["_meta"]["package_digest"],
+            ],
+            "findings_distinct": first_package["findings"] != second_package["findings"],
+            "verification_distinct": first_package["verification_items"] != second_package["verification_items"],
+            "memo_sources": [
+                first_exported["provenance"]["memo_source"],
+                second_exported["provenance"]["memo_source"],
+            ],
+            "exports": [first_export_path.name, second_export_path.name],
+        }
         report = {
             "product": "Human Gate",
             "version": __version__,
@@ -412,6 +544,8 @@ def main() -> None:
             "keyboard_request_id": keyboard_request,
             "runs": runs,
             "core_package": core_package,
+            "second_core_package": second_core_package,
+            "dual_model_packages": dual_model_packages,
             "files": manifest,
             "model_sent": True,
             "synthetic_model_sent": True,

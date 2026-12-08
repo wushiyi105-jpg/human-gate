@@ -4,6 +4,12 @@ A human approval gate for high-risk customer communications.
 
 Human Gate turns an agent's pending external action into an approval request, routes it by risk, records each human decision and seals a verifiable receipt when the gate closes.
 
+## 0.4.1 evidence hardening
+
+- **Two requests, two model packages**: the same business input creates two independent approval requests; the synthetic BYOK HTTP model returns materially different findings, verification items and memos. Each request is previewed, confirmed, adopted and signed off, then exported as a separate formal record.
+- **Distinctness assertions**: both records share the same business `request_digest` but differ in run id, package digest, findings, verification items and adopted memo; provenance, receipt bindings and adoption versions match each request's own model run.
+- **Evidence scale**: 21 PNG screenshots, two export JSON files and a manifest; the second request's core run and export are captured.
+
 ## 0.4.0
 
 - **Core model path**: with BYOK configured, a new request goes straight to a model approval-package preview. The model produces risk analysis, verification items, an adoptable memo and a checklist; the user must explicitly adopt it before it becomes the formal artifact.

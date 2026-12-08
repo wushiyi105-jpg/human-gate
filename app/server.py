@@ -29,7 +29,7 @@ def _redirect(location: str) -> tuple[int, str, dict[str, str]]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "HumanGate/0.4.0"
+    server_version = "HumanGate/0.4.1"
 
     def _send(self, code: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
         data = body.encode("utf-8")

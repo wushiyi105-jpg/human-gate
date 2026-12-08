@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Human Gate"
 TAGLINE = "把高风险客户沟通送上人工闸门，按风险会签，留下可复核的决定与回执。"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 ANALYSIS_MIN_MEMO = 200
 ANALYSIS_MIN_FINDINGS = 3
 ANALYSIS_MIN_CHECKS = 3

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "human-gate"
-version = "0.4.0"
+version = "0.4.1"
 description = "高风险客户沟通的人工审批闸门"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]

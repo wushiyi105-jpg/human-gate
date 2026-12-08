@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 — 2026-12-08
+
+- 补 HG-MC1 证据：同一业务输入创建两个互相独立的审批请求，合成 BYOK HTTP 模型对两次 `generate` 返回实质不同的风险发现、待核验事项和摘要；两个请求分别经新建预览、确认、`/memo` 采用和双人会签，导出两条正式记录。
+- 测试断言两条审批记录的 `request_digest` 相同但 `run_id`、`package_digest`、风险发现、待核验事项和采用摘要不同；每条记录的 `memo_source=model`、`formal_model_package=true`，导出/回执的包摘要与各自 run 的 `_meta.package_digest` 一致，分析绑定各自请求摘要与采用前审批版本。
+- UI 证据扩展到 21 张 PNG + 2 份导出 JSON + manifest；新增第二请求核心运行、第二导出截图，并在 manifest 写入 `dual_model_packages` 对照。
+- 版本升为 0.4.1；0.4.0 的模型主路径、75×2 JUnit、wheel 与 19 PNG 证据保留，不移动旧 tag。
+
 ## 0.4.0 — 2026-12-08
 
 - 核心模型主路径：审批分析包由 BYOK 模型生成，结构化包含风险级别与理由、至少 3 条风险发现、至少 3 条待核验事项、至少 200 字可采用摘要、检查清单与建议说明。
