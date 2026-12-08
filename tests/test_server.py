@@ -65,7 +65,7 @@ class ServerTest(unittest.TestCase):
             },
         )
         self.assertEqual(status, 303)
-        return location.rsplit("/", 1)[-1]
+        return location.rsplit("/", 1)[-1].split("?", 1)[0]
 
     def test_landing_and_workbench(self):
         status, body = self.get("/")

@@ -264,7 +264,7 @@ def main() -> None:
         )
         if status != 303:
             raise AssertionError(f"second create failed: {status}")
-        second_request = location.rsplit("/", 1)[-1]
+        second_request = location.rsplit("/", 1)[-1].split("?", 1)[0]
         runs["second_request"] = second_request
         server.STORE.save_settings(
             {
@@ -367,8 +367,8 @@ def main() -> None:
             )
             page.locator('button[type="submit"]').focus()
             page.keyboard.press("Enter")
-            page.wait_for_url(re.compile(r"/app/requests/[a-f0-9]{12}$"), timeout=15000)
-            keyboard_request = page.url.rsplit("/", 1)[-1]
+            page.wait_for_url(re.compile(r"/app/requests/[a-f0-9]{12}(?:\?.*)?$"), timeout=15000)
+            keyboard_request = page.url.rsplit("/", 1)[-1].split("?", 1)[0]
             capture(page, base, f"/app/requests/{keyboard_request}", "13-keyboard-created-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/pending/{pending_one}", "14-pending-step-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/pending/{pending_two}", "15-pending-finish-390.png", out, 390, manifest)

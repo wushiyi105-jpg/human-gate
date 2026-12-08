@@ -398,7 +398,7 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(final["result"]["status"], "rejected")
             self.assertEqual(len(final["result"]["approvals"]), 1)
             if isinstance(outcomes["memo"], dict):
-                self.assertEqual(final["result"]["memo"], "并发摘要草稿")
+                self.assertEqual(final["result"]["memo"], "并发手工摘要草稿")
                 self.assertEqual(final["result"]["approval_version"], 2)
                 self.assertEqual(
                     [entry["kind"] for entry in final["result"]["timeline"]][-3:],

@@ -219,7 +219,7 @@ def _analysis_list(
     item_max: int,
 ) -> list[str]:
     if not isinstance(value, list):
-        raise ValueError(f"{label}必须是数组")
+        raise ValueError(f"{label}必须是数组")  # noqa: TRY004 - public validation error
     items = [str(item).strip() for item in value if str(item).strip()]
     if len(items) < minimum:
         raise ValueError(f"{label}至少需要 {minimum} 条")
@@ -238,11 +238,11 @@ def validate_analysis_package(payload: dict[str, Any], result: dict[str, Any]) -
     level or replace the program's role/countersign policy.
     """
     if not isinstance(payload, dict):
-        raise ValueError("审批分析包必须是 JSON 对象")
+        raise ValueError("审批分析包必须是 JSON 对象")  # noqa: TRY004 - public validation error
     title = _analysis_text(payload.get("title"), "审批包标题", 4, 160)
     risk = payload.get("risk_assessment")
     if not isinstance(risk, dict):
-        raise ValueError("缺少结构化风险分析")
+        raise ValueError("缺少结构化风险分析")  # noqa: TRY004 - public validation error
     level = str(risk.get("level", "")).strip()
     if level not in RISK_POLICY:
         raise ValueError("风险分析级别只能是 low、medium 或 high")
@@ -594,7 +594,7 @@ def adopt_model_memo(
         raise ValueError("运行 ID 与待采用的模型运行不一致")
     output = run.get("output")
     if not isinstance(output, dict):
-        raise ValueError("模型运行输出损坏")
+        raise ValueError("模型运行输出损坏")  # noqa: TRY004 - validation boundary
     meta = output.get("_meta")
     if not isinstance(meta, dict) or meta.get("provider") != "byok":
         raise ValueError("模型运行缺少 BYOK 来源元数据")
@@ -609,7 +609,7 @@ def adopt_model_memo(
         raise ValueError("审批版本已变化，模型审批包失效")
     input_record = run.get("input")
     if not isinstance(input_record, dict):
-        raise ValueError("模型运行输入损坏")
+        raise ValueError("模型运行输入损坏")  # noqa: TRY004 - validation boundary
     if input_record.get("_snapshot_digest") != result["request_digest"]:
         raise ValueError("模型运行输入与当前审批请求不一致")
     if int(input_record.get("_approval_version", -1)) != int(result.get("approval_version", 0)):
